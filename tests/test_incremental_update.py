@@ -6,16 +6,18 @@ from datetime import date
 
 import boto3
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from moto import mock_aws
 
 from japan_swing_market.catalog import DATASETS, DEFAULT_DATASETS, OPTIONS_225, OPTIONS_225_COLUMNS
+from japan_swing_market.client import APIError
 from japan_swing_market.daily_update import DailyUpdate, compare_clean, data_signature
 from japan_swing_market.lake import Lake, digest, normalize, table, write_parquet
 from japan_swing_market.pipeline import Pipeline, days
 from japan_swing_market.quality_cache import CACHE_PATH
 from japan_swing_market.report import report
-from japan_swing_market.research import build
+from japan_swing_market.research import build, connect
 from japan_swing_market.storage import Storage
 
 
@@ -121,6 +123,82 @@ def test_no_change_reads_only_metadata_and_never_republishes(remote):
     assert not (worker.root / "raw").exists()
     assert not (worker.root / "clean").exists()
     assert len(feed.api_calls) == 13  # One calendar query, twelve small catalogs.
+
+
+@mock_aws
+def test_bulk_correction_without_mktcap_publishes_without_losing_listed_caps(tmp_path):
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="market-test")
+    feed = Feed()
+    feed.rows["prices"] = [{**row, "MktCap": 12_000_000} for row in feed.rows["prices"]]
+    seeded = seed(tmp_path, s3, feed)
+    old = pq.read_table(seeded.root / "clean/prices/2026-11.parquet").to_pylist()
+    feed.rows["prices"] = [price(close=101), price("72030")]
+    feed.versions["prices"] = "v2"
+    worker = Storage(tmp_path / "worker", client=s3, bucket="market-test")
+    result = DailyUpdate(worker, feed, "2026-11-14").run()
+    assert result["status"] == "succeeded" and result["published_snapshot"] == "passed"
+    new = pq.read_table(worker.root / "clean/prices/2026-11.parquet").to_pylist()
+    assert [r["MktCap"] for r in new] == ["12000000", "12000000"]
+    assert [r["_mktcap_row_hash"] for r in new] == [r["_row_hash"] for r in old]
+    assert [r["_mktcap_observed_at"] for r in new] == [r["_observed_at"] for r in old]
+    assert [r["C"] for r in new] == [100, 101]
+    lake = Lake(worker.root)
+    entry = next(item for item in lake.state["bulk"].values() if item["dataset"] == "prices")
+    assert "MktCap" not in gzip.decompress(gzip.decompress((worker.root / entry["raw"]).read_bytes())).decode().splitlines()[0]
+    with connect(lake) as db:
+        assert db.execute("SELECT market_cap_listed_yen,market_cap_net_yen FROM market_caps WHERE Code='86970'").fetchone() == (
+            12_000_000_000_000, 100_000_000,
+        )
+    previous_manifest = json.loads(seeded.marker.read_bytes())["files"]
+    published_manifest = json.loads(worker.marker.read_bytes())["files"]
+    assert all(published_manifest[key] == value for key, value in previous_manifest.items() if key.startswith("raw/"))
+
+
+def test_incremental_api_without_key_accepts_new_day_and_defers_unavailable_valuation(remote, monkeypatch):
+    _, worker, feed = remote
+    next_day = "2026-11-16"
+    originals = feed.pages
+    download = feed.download
+    feed.versions["valuation"] = "v2"
+    request = {"outage": True}
+
+    def requested(key):
+        if request["outage"] and key.startswith("valuation_"):
+            raise APIError("mock transport outage")
+        return download(key)
+
+    def pages(endpoint, params):
+        if endpoint == "/markets/calendar":
+            yield {"data": [{"Date": str(day), "HolDiv": "1" if str(day) in (DAY, next_day) else "0"}
+                            for day in days(params["from"], params["to"])]}
+        elif params.get("date") == next_day:
+            dataset = next(name for name, spec in DATASETS.items() if endpoint == spec.endpoint)
+            if dataset == "valuation" and request["outage"]:
+                yield {"data": []}
+                return
+            yield {"data": [{**r, "Date": next_day} for r in feed.rows[dataset]]}
+        else:
+            yield from originals(endpoint, params)
+
+    monkeypatch.setattr(feed, "download", requested)
+    monkeypatch.setattr(feed, "pages", pages)
+    result = DailyUpdate(worker, feed, "2026-11-17").run()
+    lake = Lake(worker.root)
+    assert result["status"] == "succeeded" and result["published_snapshot"] == "passed"
+    assert result["valuation_bulk_deferred"] and result["valuation_degraded"]
+    assert list(result["valuation_daily_failures"]) == [next_day]
+    assert lake.state["incremental_update"]["end"] == next_day
+    report_data = json.loads((worker.root / "reports/latest.json").read_bytes())
+    assert report_data["core_coverage_complete"] and not report_data["coverage_complete"]
+    with connect(lake) as db:
+        assert db.execute("SELECT count(*) FROM market_caps WHERE Date=? AND market_cap_listed_yen IS NULL "
+                          "AND market_cap_net_yen IS NULL", [next_day]).fetchone() == (2,)
+    request["outage"] = False
+    repaired = DailyUpdate(worker, feed, "2026-11-17").run()
+    assert repaired["status"] == "succeeded" and not repaired["valuation_daily_failures"]
+    assert json.loads((worker.root / "reports/latest.json").read_bytes())["coverage_complete"]
+    assert feed.downloads == ["valuation_20261113.csv.gz"]
 
 
 def test_metadata_regeneration_does_not_overwrite_raw_or_observation_times(remote):

@@ -58,7 +58,7 @@ def public_evidence(mode, run):
         raise ValueError("Snapshot verification did not pass")
     # This date comes from the job clock, not from market records or catalog entries.
     target_day = datetime.strptime(run["end"], "%Y-%m-%d").date().isoformat()
-    return {
+    evidence = {
         "status": status,
         "authenticated": True,
         "target_date_jst": target_day,
@@ -67,6 +67,9 @@ def public_evidence(mode, run):
         "catalog_changes_detected": bool(run["pending_files"]),
         "published_snapshot_verified": published,
     }
+    if run.get("valuation_degraded") is True:
+        evidence["valuation_degraded"] = True
+    return evidence
 
 
 def main():

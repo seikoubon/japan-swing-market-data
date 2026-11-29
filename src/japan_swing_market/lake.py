@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .catalog import DATASETS, OPTIONS_225, is_numeric
+from .market_cap import valid_million
 
 
 def now():
@@ -102,6 +103,8 @@ def normalize(name, rows, observed):
 
 def table(name, rows):
     fields = sorted({k for row in rows for k in row} | set(DATASETS[name].keys))
+    if name == "prices" and "MktCap" not in fields:
+        fields.append("MktCap")
     schema = pa.schema(
         [
             (
@@ -206,6 +209,8 @@ class Lake:
                 r for r in old if not (r[spec.date] in dates and (codes is None or r.get("Code") in codes))
             ]
             new = [r for r in rows if r[spec.date].strftime("%Y-%m") == month]
+            if name == "prices":
+                new = preserve_listed_caps(new, old, dates, codes, month)
             combined = retained + new
             dedup = {}
             for r in combined:
@@ -222,4 +227,25 @@ class Lake:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"at": now(), **event}, ensure_ascii=False, default=str) + "\n")
+
+
+def preserve_listed_caps(rows, old, dates, codes, month):
+    saved = {
+        (r["Date"], r["Code"]): r for r in old
+        if r["Date"] in dates and (codes is None or r["Code"] in codes) and valid_million(r.get("MktCap"))
+    }
+    missing = saved.keys() - {(r["Date"], r["Code"]) for r in rows}
+    if missing:
+        raise ValueError(f"Price refresh omitted {len(missing)} keys with archived listed market capitalization in {month}")
+    result = []
+    for row in rows:
+        previous = saved.get((row["Date"], row["Code"]))
+        if previous is not None and not valid_million(row.get("MktCap")):
+            row = {
+                **row, "MktCap": previous["MktCap"],
+                "_mktcap_row_hash": previous.get("_mktcap_row_hash") or previous["_row_hash"],
+                "_mktcap_observed_at": previous.get("_mktcap_observed_at") or previous["_observed_at"],
+            }
+        result.append(row)
+    return result
 
