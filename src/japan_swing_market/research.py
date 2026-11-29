@@ -4,6 +4,7 @@ import duckdb
 
 from .catalog import DATASETS, MARKETS
 from .lake import atomic, canonical, now
+from .market_cap import install_view
 
 
 def quoted_path(path):
@@ -16,6 +17,8 @@ def connect(lake):
         if lake.files(name):
             pattern = quoted_path(lake.root / "clean" / name / "*.parquet")
             con.execute(f'CREATE VIEW "{name}" AS SELECT * FROM read_parquet({pattern}, union_by_name=true)')
+    if lake.files("prices"):
+        install_view(con, valuation=bool(lake.files("valuation")))
     for name in ("prices", "financials", "margin"):
         path = lake.root / "research" / f"{name}.parquet"
         if path.exists() and not lake.state.get("derived_stale"):
@@ -143,6 +146,8 @@ def inventory(lake):
         codes = (
             'count(distinct "Code")' if name not in {"calendar", "investor_types", "short_ratio"} else "NULL"
         )
+        if name == "short_sales" and "Code" not in {r[0] for r in con.execute("DESCRIBE short_sales").fetchall()}:
+            codes = "0"
         count, first, last, securities = con.execute(
             f'SELECT count(*),min("{spec.date}"),max("{spec.date}"),{codes} FROM "{name}"'
         ).fetchone()

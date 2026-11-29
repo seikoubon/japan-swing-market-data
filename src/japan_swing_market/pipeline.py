@@ -7,7 +7,9 @@ import time
 from datetime import date, timedelta
 
 from .catalog import DATASETS, OPTIONS_225, OPTIONS_225_COLUMNS
+from .client import APIError
 from .lake import canonical, code, digest, iso, normalize, now
+from .market_cap import valid_million
 from .quality import assert_valid, quarantine_financial_periods
 
 
@@ -39,9 +41,10 @@ class Pipeline:
     def __init__(self, client, lake):
         self.client, self.lake = client, lake
 
-    def fetch(self, name, params, *, refresh=False, dates=None, codes=None):
+    def fetch(self, name, params, *, refresh=False, dates=None, codes=None, require_valuation=False):
         try:
-            return self._fetch(name, params, refresh=refresh, dates=dates, codes=codes)
+            return self._fetch(name, params, refresh=refresh, dates=dates, codes=codes,
+                               require_valuation=require_valuation)
         except Exception as exc:
             self.lake.log(
                 {
@@ -54,7 +57,7 @@ class Pipeline:
             )
             raise
 
-    def _fetch(self, name, params, *, refresh=False, dates=None, codes=None):
+    def _fetch(self, name, params, *, refresh=False, dates=None, codes=None, require_valuation=False):
         spec = DATASETS[name]
         key = digest(canonical({"dataset": name, "params": params}))
         previous = self.lake.state["requests"].get(key)
@@ -65,7 +68,14 @@ class Pipeline:
         for page in self.client.pages(spec.endpoint, params):
             raw_paths.append(self.lake.raw(name, canonical(page), page["data"], observed))
             records.extend(page["data"])
-        normalized = normalize(name, records, observed)
+        if require_valuation and not any(valid_million(row.get("MktCap")) for row in records):
+            raise APIError("Daily valuation has no valid market capitalization")
+        try:
+            normalized = normalize(name, records, observed)
+        except (TypeError, ValueError) as exc:
+            if not require_valuation:
+                raise
+            raise APIError("Invalid daily valuation data") from exc
         if name == "calendar":
             requested = set(days(params["from"], params["to"]))
             found = {r["Date"] for r in normalized}
@@ -74,11 +84,17 @@ class Pipeline:
         if spec.required_daily and not records:
             raise ValueError(f"{name}: required dataset empty; update may be delayed")
         if dates is not None and any(r[spec.date] not in set(dates) for r in normalized):
-            raise ValueError(f"{name}: response outside requested scope")
+            error = APIError if require_valuation else ValueError
+            raise error(f"{name}: response outside requested scope")
         if codes is not None and any(r.get("Code") not in codes for r in normalized):
             raise ValueError(f"{name}: response outside requested security scope")
         normalized = quarantine_financial_periods(name, normalized, self.lake, key)
-        assert_valid(name, normalized, self.lake)
+        try:
+            assert_valid(name, normalized, self.lake)
+        except ValueError as exc:
+            if not require_valuation:
+                raise
+            raise APIError("Daily valuation failed data quality validation") from exc
         self.lake.state["derived_stale"] = True
         self.lake.replace(name, normalized, dates=dates, codes=codes)
         entry = {
@@ -90,6 +106,8 @@ class Pipeline:
             "status": "complete",
         }
         self.lake.state["requests"][key] = entry
+        if require_valuation:
+            self.lake.state.get("valuation_daily_failures", {}).pop(params["date"], None)
         self.lake.save()
         self.lake.log({"event": "fetch_complete", **entry})
         return len(records)
@@ -105,7 +123,7 @@ class Pipeline:
             )
         return sorted(r["Date"] for r in selected if r["HolDiv"] == "1")
 
-    def api_range(self, names, start, end, refresh=False):
+    def api_range(self, names, start, end, refresh=False, *, daily_valuation=False, skip_valuation=()):
         business_days = self.calendar(start, end, refresh=refresh)
         for name in names:
             if name == "calendar":
@@ -122,7 +140,26 @@ class Pipeline:
                 )
                 continue
             for day in target_days:
-                self.fetch(name, {DATASETS[name].query_date: str(day)}, refresh=refresh, dates={day})
+                params = {DATASETS[name].query_date: str(day)}
+                if name != "valuation":
+                    self.fetch(name, params, refresh=refresh, dates={day})
+                elif str(day) not in skip_valuation:
+                    if daily_valuation:
+                        self.fetch_daily_valuation(day, refresh=refresh)
+                    else:
+                        self.fetch(name, params, refresh=refresh, dates={day}, require_valuation=True)
+
+    def fetch_daily_valuation(self, day, *, refresh=True):
+        day = iso(day)
+        try:
+            self.fetch("valuation", {"date": day}, refresh=refresh, dates={date.fromisoformat(day)},
+                       require_valuation=True)
+        except APIError as exc:
+            self.lake.state.setdefault("valuation_daily_failures", {})[day] = {"at": now(), "reason": str(exc)}
+            self.lake.save()
+            self.lake.log({"event": "valuation_daily_unavailable", "date": day, "status": "degraded"})
+            return False
+        return True
 
     def bulk_catalog(self, names, start, end):
         catalog = {}
@@ -162,11 +199,12 @@ class Pipeline:
         return pending
 
     def bulk(self, names, start, end, max_files=10, deadline=None, *, catalog=None,
-             restore_raw=None, payloads=None, starts=None):
+             restore_raw=None, payloads=None, starts=None, defer_valuation=False):
         """Resume unchanged files using Key + LastModified + Size; refresh changed archives."""
         starts = starts or {}
         count = 0
         applied_scopes = {}
+        valuation_deferred = False
         for name in names:
             if name == "calendar" and (catalog is None or name not in catalog):
                 self.calendar(start, end, refresh=True)
@@ -204,18 +242,25 @@ class Pipeline:
                     continue
                 if not cached and (count >= max_files or (deadline and time.monotonic() >= deadline)):
                     return {"processed_files": count, "more_pending": True,
-                            "applied_scopes": applied_scopes}
+                            "applied_scopes": applied_scopes, "valuation_bulk_deferred": valuation_deferred}
                 if raw_known and restore_raw:
                     restore_raw(raw_previous["raw"])
                 raw_cached = bool(raw_known and (self.lake.root / raw_previous["raw"]).exists())
                 observed = raw_previous["observed_at"] if raw_cached else now()
                 self.lake.log({"event": "bulk_started", "dataset": name, "key": key, "cached": cached})
-                payload = (
-                    gzip.decompress((self.lake.root / raw_previous["raw"]).read_bytes())
-                    if raw_cached
-                    else payloads[(name, key)] if payloads and (name, key) in payloads
-                    else self.client.download(key)
-                )
+                try:
+                    payload = (
+                        gzip.decompress((self.lake.root / raw_previous["raw"]).read_bytes())
+                        if raw_cached
+                        else payloads[(name, key)] if payloads and (name, key) in payloads
+                        else self.client.download(key)
+                    )
+                except APIError:
+                    if name != "valuation" or not defer_valuation:
+                        raise
+                    valuation_deferred = True
+                    self.lake.log({"event": "valuation_bulk_unavailable", "status": "degraded"})
+                    break
                 # Preserve bytes before validation; malformed CSV remains available for inspection.
                 raw_ref = self.lake.raw(name, payload, [], observed, kind="csv-gzip")
                 self.lake.state.setdefault("bulk_raw", {})[state_key] = {
@@ -259,10 +304,24 @@ class Pipeline:
                     self.lake.log({"event": "bulk_scope_inferred_from_rows", "dataset": name, "key": key})
                 if name == "calendar" and {r["Date"] for r in normalized} != set(days(first_day, end)):
                     raise ValueError("Bulk calendar range is incomplete; do not infer holidays")
+                if name == "valuation":
+                    valid_dates = {r["Date"] for r in normalized if valid_million(r.get("MktCap"))}
+                    if {r["Date"] for r in normalized} - valid_dates or not valid_dates:
+                        if not defer_valuation:
+                            raise ValueError("Valuation Bulk has dates without valid market capitalization")
+                        valuation_deferred = True
+                        self.lake.log({"event": "valuation_bulk_without_market_cap", "status": "degraded"})
+                        break
+                    # A partial month may omit sessions still present in the daily archive.
+                    scope &= valid_dates
                 normalized = quarantine_financial_periods(name, normalized, self.lake, state_key)
                 assert_valid(name, normalized, self.lake)
                 self.lake.state["derived_stale"] = True
                 self.lake.replace(name, normalized, dates=scope)
+                if name == "valuation":
+                    failures = self.lake.state.get("valuation_daily_failures", {})
+                    for day in scope:
+                        failures.pop(str(day), None)
                 applied_scopes[name] = sorted(set(applied_scopes.get(name, [])) | {str(d) for d in scope})
                 self.lake.state["bulk"][state_key] = {
                     "file": fingerprint,
@@ -289,7 +348,8 @@ class Pipeline:
                 touched.update(scope)
                 if not cached:
                     count += 1
-        return {"processed_files": count, "more_pending": False, "applied_scopes": applied_scopes}
+        return {"processed_files": count, "more_pending": False, "applied_scopes": applied_scopes,
+                "valuation_bulk_deferred": valuation_deferred}
 
     def smoke(self, start, end, codes=("86970", "72030")):
         business = self.calendar(start, end, refresh=True)

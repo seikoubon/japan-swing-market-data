@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .catalog import DATASETS, DEFAULT_DATASETS, INCREMENTAL_DATASETS, OPTIONS_225
+from .client import APIError
 from .lake import Lake, atomic, canonical, digest, iso, now, write_parquet
 from .pipeline import Pipeline, bulk_dates, days
 from .report import report
@@ -117,7 +118,12 @@ class DailyUpdate:
             business = sorted(d for d, div in recent_calendar.items() if d >= latest and div == "1")
             expected = business[-1] if business else latest
             pipe = Pipeline(self.client, lake)
-            catalog = pipe.bulk_catalog(DEFAULT_DATASETS, start, end)
+            catalog = pipe.bulk_catalog(tuple(name for name in DEFAULT_DATASETS if name != "valuation"), start, end)
+            try:
+                catalog.update(pipe.bulk_catalog(("valuation",), start, end))
+            except APIError:
+                catalog["valuation"] = []
+                self.result["valuation_catalog_deferred"] = True
             options_catalog = pipe.bulk_catalog((OPTIONS_225,), None, None)[OPTIONS_225]
             options_files = []
             for item in options_catalog:
@@ -145,10 +151,14 @@ class DailyUpdate:
                                         if div in {"1", "2"} and listed_through < d <= end),
                                 }})
             self.result["timings"]["preflight"] = time.monotonic() - started
+            valuation_failures = lake.state.get("valuation_daily_failures", {})
+            recent_start = str(date.fromisoformat(expected) - timedelta(days=14))
+            recent_failures = {day for day in valuation_failures if recent_start <= day <= expected}
             fresh = all(previous_report.get("inventory", {}).get(n, {}).get("end", "") >= expected
-                        for n in ("master", "prices", "indices", "valuation", "short_ratio"))
+                        for n in ("master", "prices", "indices", "valuation", "short_ratio")) and not recent_failures
             quality = (previous_report.get("errors") == 0
-                       and previous_report.get("coverage_complete") is True)
+                       and previous_report.get("core_coverage_complete",
+                                               previous_report.get("coverage_complete")) is True)
             verified = (previous.get("data_signature") == data_signature(self.baseline["files"])
                         and previous.get("quality_sha") == digest((self.root / "reports/latest.json").read_bytes())
                         and not lake.state.get("derived_stale") and not lake.state.get("incremental_pending"))
@@ -188,7 +198,13 @@ class DailyUpdate:
                     stage = time.monotonic()
                     content_unchanged = True
                     for info, prior in candidates:
-                        payload = self.client.download(info["Key"])
+                        try:
+                            payload = self.client.download(info["Key"])
+                        except APIError:
+                            if info["dataset"] != "valuation":
+                                raise
+                            content_unchanged = False
+                            break
                         prefetched[(info["dataset"], info["Key"])] = payload
                         same = (len(payload) == info["Size"] and digest(payload)
                                 == (self.root / prior["raw"]).name.split(".")[0])
@@ -217,7 +233,8 @@ class DailyUpdate:
                     summary = {k: v for k, v in saved_options.items() if k != "pending_sessions"}
                     self.result[OPTIONS_225].update(summary)
                 self.result.update({"status": "unchanged", "validation": "reused_verified_snapshot",
-                                    "last_full_quality_at": previous_report["generated_at"]})
+                                    "last_full_quality_at": previous_report["generated_at"],
+                                    "valuation_degraded": previous_report.get("valuation_degraded", False)})
                 return self.result
 
             stage = time.monotonic()
@@ -254,7 +271,7 @@ class DailyUpdate:
                 atomic(self.root / f"reports/catalog-{name}.json", canonical(files))
             outcome = pipe.bulk(INCREMENTAL_DATASETS, start, end, max_files=self.maximum,
                                 catalog=catalog, restore_raw=self.storage.restore_file,
-                                payloads=prefetched, starts=starts)
+                                payloads=prefetched, starts=starts, defer_valuation=True)
             self.result.update(outcome)
             # Monthly bulk data can start before the rolling API entitlement date.
             # Use the official full calendar CSV for just that older edge.
@@ -274,11 +291,24 @@ class DailyUpdate:
             applied_scopes = outcome["applied_scopes"]
             try:
                 for name in ("master", "prices", "indices", "valuation", "short_ratio"):
-                    found = {str(r[0]) for r in con.execute(
-                        f'SELECT DISTINCT Date FROM "{name}" WHERE Date BETWEEN ? AND ?',
-                        [latest, end]).fetchall()}
-                    for day in sorted(set(business) - found):
-                        pipe.fetch(name, {"date": day}, refresh=True, dates={day})
+                    if name == "valuation":
+                        failures = lake.state.get("valuation_daily_failures", {})
+                        needed = set(business) | (recent_failures & failures.keys())
+                        found = {str(r[0]) for r in con.execute(
+                            "SELECT DISTINCT Date FROM market_caps WHERE Date BETWEEN ? AND ? "
+                            "AND market_cap_net_yen>0", [min(needed, default=latest), end]).fetchall()}
+                        needed = (needed - found) | (recent_failures & failures.keys())
+                    else:
+                        found = {str(r[0]) for r in con.execute(
+                            f'SELECT DISTINCT Date FROM "{name}" WHERE Date BETWEEN ? AND ?',
+                            [latest, end]).fetchall()}
+                        needed = set(business) - found
+                    for day in sorted(needed):
+                        if name == "valuation":
+                            if not pipe.fetch_daily_valuation(day):
+                                continue
+                        else:
+                            pipe.fetch(name, {"date": day}, refresh=True, dates={date.fromisoformat(day)})
                         applied_scopes[name] = sorted(set(applied_scopes.get(name, [])) | {day})
                         if name == "prices":
                             price_days.append(date.fromisoformat(day))
@@ -302,14 +332,16 @@ class DailyUpdate:
             self.result["timings"]["reconcile_prices"] = time.monotonic() - adjustment_started
             profile = self.result["quality_profile"] = {}
             quality_result = report(lake, use_row_cache=True, timings=profile)
-            if quality_result["errors"] or not quality_result.get("coverage_complete") or (
+            if quality_result["errors"] or not quality_result.get("core_coverage_complete") or (
                 quality_result.get("freshness", {}).get("delayed")
             ):
                 raise ValueError("Market quality, coverage or freshness validation failed")
             self.result[OPTIONS_225].update(quality_result[OPTIONS_225])
             self.result.update({"reconciliation": reconciliation, "before_inventory": before,
                                 "inventory": quality_result["inventory"],
-                                "quality_errors": quality_result["errors"]})
+                                "quality_errors": quality_result["errors"],
+                                "valuation_degraded": quality_result["valuation_degraded"],
+                                "valuation_daily_failures": quality_result["valuation_daily_failures"]})
             self.result["timings"]["build_validate"] = time.monotonic() - stage
             if compare_before_publication:
                 self.result["semantic_comparison"] = compare_clean(
@@ -415,7 +447,8 @@ def compare_clean(before, after, applied_scopes=None):
                         + "],union_by_name=true,filename=true)")
             omit = {"_row_hash", "_observed_at", "filename"}
             if name == "prices":
-                omit.update({"AdjO", "AdjH", "AdjL", "AdjC", "AdjVo"})
+                omit.update({"AdjO", "AdjH", "AdjL", "AdjC", "AdjVo",
+                             "_mktcap_row_hash", "_mktcap_observed_at"})
             fields = sorted(r[0] for r in con.execute("DESCRIBE compared").fetchall() if r[0] not in omit)
             quoted = ",".join('"' + f.replace('"', '""') + '"' for f in fields)
             rows = con.execute("SELECT starts_with(filename,?),count(*),bit_xor(hash(" + quoted

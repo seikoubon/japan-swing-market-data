@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
@@ -6,6 +6,7 @@ import pyarrow.parquet as pq
 
 from .catalog import DATASETS, OPTIONS_225
 from .lake import atomic, canonical, now
+from .market_cap import health
 from .quality_cache import summarize_clean_rows
 from .research import connect, inventory
 
@@ -166,6 +167,25 @@ def report(lake, *, use_row_cache=False, timings=None):
             summary["errors"] += details["duplicate_keys"] + len(details["unexpected_sessions"])
             summary["warnings"] += details["iv_missing"]
         summary["coverage_complete"] = not any(summary["coverage_gaps"].values())
+        if planned.get("mode") in {"daily", "incremental"}:
+            failures = lake.state.get("valuation_daily_failures", {})
+            summary["valuation_daily_failures"] = {
+                str(day): failures[str(day)] for day in sorted(business) if str(day) in failures
+            }
+            summary["coverage_complete"] &= not bool(summary["valuation_daily_failures"])
+            summary["core_coverage_complete"] = not any(
+                gaps for name, gaps in summary["coverage_gaps"].items() if name != "valuation"
+            )
+            if lake.files("prices"):
+                recent = max(planned["start"], str(date.fromisoformat(planned["end"]) - timedelta(days=21)))
+                universe = any(row[0] == "universe" for row in con.execute("SHOW TABLES").fetchall())
+                summary["market_cap_daily"] = health(con, recent, planned["end"], universe=universe)
+            summary["valuation_degraded"] = bool(
+                summary["valuation_daily_failures"] or summary["coverage_gaps"].get("valuation")
+                or any(row["absent"] or row["concentrated"] or row["missing_rate_jump"]
+                       or row["reference_missing_or_small"]
+                       for row in summary.get("market_cap_daily", {}).get("net", {}).values())
+            )
     if lake.files("prices"):
         latest = con.execute("SELECT max(Date) FROM prices").fetchone()[0]
         if latest and lake.files("calendar"):
@@ -199,6 +219,8 @@ def report(lake, *, use_row_cache=False, timings=None):
             f"Requested-range coverage complete: {summary['coverage_complete']}",
             "See latest.json coverage_gaps for missing sessions; sparse datasets need publication-aware review.",
         ]
+    if summary.get("valuation_degraded"):
+        lines += ["", "Valuation is degraded. See latest.json for affected sessions and market cap quality."]
     atomic(lake.root / "reports" / "latest.md", "\n".join(lines).encode())
     return summary
 
