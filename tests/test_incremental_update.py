@@ -125,6 +125,27 @@ def test_no_change_reads_only_metadata_and_never_republishes(remote):
     assert len(feed.api_calls) == 13  # One calendar query, twelve small catalogs.
 
 
+@pytest.mark.parametrize(("today", "earliest"), [
+    ("2026-11-30", "2016-11-30"),
+    ("2028-02-29", "2018-02-28"),
+])
+def test_refresh_calendar_stays_within_rolling_entitlement(remote, monkeypatch, today, earliest):
+    _, worker, feed = remote
+    pages = feed.pages
+
+    def enforce_entitlement(endpoint, params):
+        if endpoint == "/markets/calendar" and params["from"] < earliest:
+            raise APIError("HTTP 400 at /markets/calendar")
+        yield from pages(endpoint, params)
+
+    monkeypatch.setattr(feed, "pages", enforce_entitlement)
+    feed.versions["prices"] = "v2"
+    result = DailyUpdate(worker, feed, today, end=DAY).run()
+
+    assert ("/markets/calendar", {"from": earliest, "to": DAY}) in feed.api_calls
+    assert result["published_snapshot"] == "passed"
+
+
 @mock_aws
 def test_bulk_correction_without_mktcap_publishes_without_losing_listed_caps(tmp_path):
     s3 = boto3.client("s3", region_name="us-east-1")

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import time
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -106,7 +107,9 @@ class DailyUpdate:
             ):
                 raise ValueError("Existing verified market inventory required")
             end = self.end
-            start = str(self.today.replace(year=self.today.year - 10, day=min(self.today.day, 28)))
+            start_year = self.today.year - 10
+            start_day = min(self.today.day, monthrange(start_year, self.today.month)[1])
+            start = self.today.replace(year=start_year, day=start_day).isoformat()
             previous = lake.state.get("incremental_update", {})
             self.first_migration = not previous.get("version")
             latest = previous_report.get("inventory", {}).get("prices", {}).get("end")
