@@ -64,6 +64,8 @@ class Feed:
         elif endpoint == "/equities/bars/daily" and "code" in params:
             yield {"data": [{**r, "AdjC": r["C"]} for r in self.rows["prices"]
                             if r["Code"] == params["code"]]}
+        elif endpoint == "/fins/summary" and set(params) == {"date"}:
+            yield {"data": []}
         else:
             raise AssertionError(f"Unexpected broad API acquisition {endpoint}: {params}")
 
@@ -123,6 +125,61 @@ def test_no_change_reads_only_metadata_and_never_republishes(remote):
     assert not (worker.root / "raw").exists()
     assert not (worker.root / "clean").exists()
     assert len(feed.api_calls) == 13  # One calendar query, twelve small catalogs.
+
+
+@pytest.mark.parametrize(("today", "closed_days"), [
+    ("2026-11-16", ["2026-11-14", "2026-11-15"]),
+    ("2026-11-17", ["2026-11-14", "2026-11-15", "2026-11-16"]),
+])
+def test_closed_financials_published_with_or_without_disclosures(remote, monkeypatch, today, closed_days):
+    seeded, worker, feed = remote
+    pages = feed.pages
+    disclosed = {"DiscDate": closed_days[-1], "Code": "86970", "DiscNo": "1", "DiscTime": "15:00"}
+    received = []
+
+    def financial_pages(endpoint, params):
+        if endpoint == "/fins/summary":
+            received.append(params["date"])
+            yield {"data": [disclosed] if params["date"] == disclosed["DiscDate"] else []}
+        else:
+            yield from pages(endpoint, params)
+
+    monkeypatch.setattr(feed, "pages", financial_pages)
+    before = json.loads(seeded.marker.read_text())["files"]
+    result = DailyUpdate(worker, feed, today).run()
+    after = json.loads(worker.marker.read_text())["files"]
+    assert result["published_snapshot"] == "passed"
+    assert received == closed_days
+    state = json.loads((worker.root / "state.json").read_text())
+    assert sorted(state["incremental_update"]["closed_financials"]) == closed_days
+    assert all(after[path] == blob for path, blob in before.items() if path.startswith("raw/"))
+    requests = {r["params"]["date"]: r for r in state["requests"].values() if r["dataset"] == "financials"}
+    assert [requests[d]["count"] for d in closed_days] == [0] * (len(closed_days) - 1) + [1]
+    with connect(Lake(worker.root)) as db:
+        assert db.execute("SELECT DiscDate, Code FROM financials").fetchall() == [
+            (date.fromisoformat(closed_days[-1]), "86970")]
+
+    retry = Storage(worker.root.parent / "retry", client=worker.s3, bucket=worker.bucket)
+    assert DailyUpdate(retry, feed, today).run()["status"] == "unchanged"
+    assert received == closed_days
+
+
+def test_closed_evening_disclosures_are_refreshed_after_final_release(remote, monkeypatch):
+    _, worker, feed = remote
+    with monkeypatch.context() as clock:
+        clock.setattr("japan_swing_market.daily_update.now", lambda: "2026-11-15T19:35:00+09:00")
+        assert DailyUpdate(worker, feed, "2026-11-15", end="2026-11-15", jst_hour=19).run()["status"] == "succeeded"
+    evening = json.loads((worker.root / "state.json").read_text())["incremental_update"]["closed_financials"]
+    assert evening == dict.fromkeys(("2026-11-14", "2026-11-15"), "2026-11-15T19:35:00+09:00")
+
+    feed.api_calls.clear()
+    retry = Storage(worker.root.parent / "retry", client=worker.s3, bucket=worker.bucket)
+    with monkeypatch.context() as clock:
+        clock.setattr("japan_swing_market.daily_update.now", lambda: "2026-11-16T04:05:00+09:00")
+        assert DailyUpdate(retry, feed, "2026-11-16").run()["status"] == "succeeded"
+    assert [params["date"] for path, params in feed.api_calls if path == "/fins/summary"] == ["2026-11-15"]
+    final = json.loads((retry.root / "state.json").read_text())["incremental_update"]["closed_financials"]
+    assert final == {**evening, "2026-11-15": "2026-11-16T04:05:00+09:00"}
 
 
 @pytest.mark.parametrize(("today", "earliest"), [
@@ -324,7 +381,7 @@ def test_options_pending_after_publication_time_allow_retry_on_next_run(remote):
 
     feed.pages = next_session
     result = DailyUpdate(worker, feed, "2026-11-17").run()
-    assert result["status"] == "unchanged"
+    assert result["status"] == "succeeded"
     assert result[OPTIONS_225]["publication_due_through"] == "2026-11-16"
     assert result[OPTIONS_225]["pending_sessions"] == ["2026-11-16"]
     assert feed.downloads == []
