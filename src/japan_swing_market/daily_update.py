@@ -76,6 +76,8 @@ class DailyUpdate:
         self.maximum, self.mode = maximum, mode
         self.require_established = require_established
         self.options_due = str(self.today - timedelta(days=1 if jst_hour >= 3 else 2))
+        self.final_financial_end = str(self.today - timedelta(days=1 if jst_hour >= 1 else 2))
+        self.evening_financial_day = str(self.today) if jst_hour >= 19 else None
         self.result = {"started_at": now(), "mode": mode, "status": "running", "timings": {}}
         self.materialized = False
         self.baseline = None
@@ -120,6 +122,19 @@ class DailyUpdate:
             recent_calendar = calendar_probe(self.client, calendar_start, end)
             business = sorted(d for d, div in recent_calendar.items() if d >= latest and div == "1")
             expected = business[-1] if business else latest
+            closed_financials = dict(previous.get("closed_financials", {}))
+            financial_days = []
+            for day in sorted(d for d in recent_calendar if d > expected):
+                if day == self.evening_financial_day:
+                    earliest = f"{day}T18:00:00+09:00"
+                elif day <= self.final_financial_end:
+                    following = date.fromisoformat(day) + timedelta(days=1)
+                    earliest = f"{following}T00:30:00+09:00"
+                else:
+                    continue
+                observed = closed_financials.get(day)
+                if not observed or datetime.fromisoformat(observed) < datetime.fromisoformat(earliest):
+                    financial_days.append(day)
             pipe = Pipeline(self.client, lake)
             catalog = pipe.bulk_catalog(tuple(name for name in DEFAULT_DATASETS if name != "valuation"), start, end)
             try:
@@ -231,7 +246,8 @@ class DailyUpdate:
             if self.mode == "probe":
                 self.result["status"] = "probed"
                 return self.result
-            if (not pending or content_unchanged) and fresh and quality and verified and not audit_due:
+            if ((not pending or content_unchanged) and not financial_days
+                    and fresh and quality and verified and not audit_due):
                 if saved_options := previous_report.get(OPTIONS_225):
                     summary = {k: v for k, v in saved_options.items() if k != "pending_sessions"}
                     self.result[OPTIONS_225].update(summary)
@@ -293,6 +309,10 @@ class DailyUpdate:
             price_days = []
             applied_scopes = outcome["applied_scopes"]
             try:
+                for day in financial_days:
+                    pipe.fetch("financials", {"date": day}, refresh=True, dates={date.fromisoformat(day)})
+                    closed_financials[day] = now()
+                    applied_scopes["financials"] = sorted(set(applied_scopes.get("financials", [])) | {day})
                 for name in ("master", "prices", "indices", "valuation", "short_ratio"):
                     if name == "valuation":
                         failures = lake.state.get("valuation_daily_failures", {})
@@ -358,6 +378,7 @@ class DailyUpdate:
                 "data_signature": data_signature(files),
                 "quality_sha": digest((self.root / "reports/latest.json").read_bytes()),
                 "full_integrity_at": now() if audit_due else audit_date,
+                "closed_financials": closed_financials,
             }
             lake.state.pop("incremental_pending", None)
             lake.save()
