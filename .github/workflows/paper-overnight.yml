@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: paper-overnight
+  group: ${{ (inputs.mode == 'verify' || inputs.mode == 'shadow') && format('paper-check-{0}', github.run_id) || 'paper-overnight' }}
   cancel-in-progress: false
 jobs:
   paper:
