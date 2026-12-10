@@ -30,7 +30,7 @@ jobs:
       github.ref == 'refs/heads/main' && github.actor == 'seikoubon' &&
       (inputs.mode != 'live' || vars.PAPER_OVERNIGHT_LIVE == 'true')
     runs-on: windows-latest
-    timeout-minutes: 105
+    timeout-minutes: ${{ inputs.session == 'morning' && 105 || 75 }}
     environment: market-data
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
