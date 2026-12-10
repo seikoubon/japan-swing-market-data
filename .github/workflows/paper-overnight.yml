@@ -1,15 +1,20 @@
 name: Evening paper book
+run-name: Paper ${{ inputs.session || 'overnight' }} · ${{ inputs.trading_evening }} · ${{ inputs.mode }}
 on:
   workflow_dispatch:
     inputs:
       trading_evening:
-        description: Japanese evening date (YYYY-MM-DD)
+        description: Japanese session date (YYYY-MM-DD)
         required: true
         type: string
       mode:
         type: choice
         options: [live, verify, shadow, journal]
         default: live
+      session:
+        type: choice
+        options: [overnight, morning, late-close]
+        default: overnight
       journal_digest:
         description: Expected current journal SHA-256 for journal reconciliation
         type: string
@@ -25,7 +30,7 @@ jobs:
       github.ref == 'refs/heads/main' && github.actor == 'seikoubon' &&
       (inputs.mode != 'live' || vars.PAPER_OVERNIGHT_LIVE == 'true')
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 105
     environment: market-data
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -42,6 +47,7 @@ jobs:
       - name: Run the private paper book
         env:
           PAPER_MODE: ${{ inputs.mode }}
+          PAPER_SESSION: ${{ inputs.session || 'overnight' }}
           PAPER_EVENING: ${{ inputs.trading_evening }}
           PAPER_EXPECTED_JOURNAL: ${{ inputs.journal_digest }}
           SWING_S3_ENDPOINT: ${{ secrets.SWING_S3_ENDPOINT }}
