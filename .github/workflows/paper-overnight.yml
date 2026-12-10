@@ -8,8 +8,11 @@ on:
         type: string
       mode:
         type: choice
-        options: [live, verify, shadow]
+        options: [live, verify, shadow, journal]
         default: live
+      journal_digest:
+        description: Expected current journal SHA-256 for journal reconciliation
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -40,12 +43,13 @@ jobs:
         env:
           PAPER_MODE: ${{ inputs.mode }}
           PAPER_EVENING: ${{ inputs.trading_evening }}
+          PAPER_EXPECTED_JOURNAL: ${{ inputs.journal_digest }}
           SWING_S3_ENDPOINT: ${{ secrets.SWING_S3_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           PAPER_STATE_ACCESS_KEY_ID: ${{ secrets.PAPER_STATE_ACCESS_KEY_ID }}
           PAPER_STATE_SECRET_ACCESS_KEY: ${{ secrets.PAPER_STATE_SECRET_ACCESS_KEY }}
-          PAPER_JOURNAL_IMPORT_TOKEN: ${{ inputs.mode == 'live' && secrets.PAPER_JOURNAL_IMPORT_TOKEN || '' }}
+          PAPER_JOURNAL_IMPORT_TOKEN: ${{ (inputs.mode == 'live' || inputs.mode == 'journal') && secrets.PAPER_JOURNAL_IMPORT_TOKEN || '' }}
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONUTF8: '1'
         run: python .github/paper_runner.py
