@@ -147,4 +147,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        try:
+            from monthly_revenue import main as monthly_revenue
+            monthly_revenue()
+        except Exception as exc:
+            print(f"::warning::Monthly input unavailable ({type(exc).__name__})")
