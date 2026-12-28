@@ -11,6 +11,7 @@ import shutil
 import time
 from calendar import monthrange
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
@@ -29,6 +30,61 @@ def data_signature(files):
                              if p.startswith(("clean/", "research/", "quarantine/", "references/"))}))
 
 
+# SHA-256 of [Key, LastModified, Size] for the schema-only reissues. The
+# three changed CSVs below are deliberately absent. No raw prices in this list.
+REISSUES = frozenset(Path(__file__).with_name("reissue_20261228.sha256").read_text("ascii").splitlines())
+RIGHTS_CORRECTIONS = {
+    "b01db36f084458e3be909967517354657d40210b3e27021a0dd2994165c8198d": ("87370", "2017-05-18"),
+    "87d72ef3d45e119f815c6fd5f22bc8d03e0794365707e3eb1407d119f7090203": ("87370", "2018-07-23"),
+    "4ba259e1b934b1c53d50c0170aa6b15308ef7639c9796ea3e318394e12224115": ("32440", "2018-09-26"),
+}
+
+
+def reissue_fingerprint(info):
+    return digest(canonical([info["Key"], info["LastModified"], int(info["Size"])]))
+
+
+def retain_december_archives(catalog, lake, files, start, end):
+    """Keep verified inputs across the 2026-12-28 schema-only Bulk reissues.
+
+    Do not mark unseen bytes as downloaded. Later corrections and missing
+    coverage must still pass through the normal acquisition path.
+    """
+    retained = {}
+    for name in ("prices", "margin"):
+        for i, info in enumerate(catalog.get(name, [])):
+            if reissue_fingerprint(info) not in REISSUES:
+                continue
+            scope = bulk_dates(info["Key"])
+            if not scope:
+                continue
+            key = digest(canonical({"dataset": name, "key": info["Key"]}))
+            old = lake.state["bulk"].get(key)
+            if (not old or old["raw"] not in files or old["file"]["LastModified"] >= info["LastModified"]
+                    or f"clean/{name}/{str(min(scope))[:7]}.parquet" not in files
+                    or old["start"] > max(start, str(min(scope))) or old["end"] < min(end, str(max(scope)))):
+                continue
+            catalog[name][i] = old["file"]
+            retained[name] = retained.get(name, 0) + 1
+    return retained
+
+
+def price_reference_work(lake, price_work):
+    """Narrow only the three byte-verified rights corrections, never ordinary revisions."""
+    scopes, corrections = [], []
+    for item in price_work:
+        scope = bulk_dates(item["Key"])
+        if item["LastModified"] in {"2026-12-28T03:26:40+00:00", "2026-12-28T03:26:46+00:00"}:
+            key = digest(canonical({"dataset": "prices", "key": item["Key"]}))
+            entry = lake.state["bulk"][key]
+            correction = RIGHTS_CORRECTIONS.get(Path(entry["raw"]).name.split(".")[0])
+            if correction and scope and date.fromisoformat(correction[1]) in scope:
+                corrections.append(correction)
+                continue
+        scopes.append(scope)
+    return scopes, corrections
+
+
 def calendar_probe(client, start, end):
     rows = []
     for page in client.pages("/markets/calendar", {"from": iso(start), "to": iso(end)}):
@@ -38,18 +94,22 @@ def calendar_probe(client, start, end):
     return {iso(r["Date"]): str(r["HolDiv"]) for r in rows}
 
 
-def refresh_references(client, lake, start, end):
+def refresh_references(client, lake, start, end, corrections=()):
     """Fresh, uniform API adjustment basis; don't mix references from different runs."""
     con = connect(lake)
     actions = con.execute("""SELECT DISTINCT Code FROM prices
         WHERE AdjFactor<>1 AND Date BETWEEN ? AND ? ORDER BY Code""", [start, end]).fetchall()
     codes = sorted({"86970", "72030"} | {r[0] for r in actions})
     con.close()
-    if len(codes) > 100:
+    if len(set(codes) | {code for code, _ in corrections}) > 100:
         raise ValueError("More than 100 corporate-action codes require bounded manual review")
     rows = []
-    for security in codes:
-        for page in client.pages("/equities/bars/daily", {"code": security, "from": start, "to": end}):
+    windows = [(code, start, end) for code in codes]
+    for code, day in corrections:
+        action = date.fromisoformat(day)
+        windows.append((code, str(action - timedelta(days=7)), str(action + timedelta(days=7))))
+    for security, first, last in windows:
+        for page in client.pages("/equities/bars/daily", {"code": security, "from": first, "to": last}):
             lake.raw("validation_prices", canonical(page), page["data"], now())
             for row in page["data"]:
                 if row.get("AdjC") is not None and row.get("C") is not None:
@@ -57,7 +117,13 @@ def refresh_references(client, lake, start, end):
                                  "C": float(row["C"]), "AdjC": float(row["AdjC"])})
     if not rows:
         raise ValueError("API adjustment references empty")
-    missing = set(codes) - {r["Code"] for r in rows}
+    missing = set(codes) - {r["Code"] for r in rows if start <= str(r["Date"]) <= end}
+    for code, day in corrections:
+        action = date.fromisoformat(day)
+        if not all(any(r["Code"] == code and low <= r["Date"] <= high for r in rows)
+                   for low, high in ((action - timedelta(days=7), action - timedelta(days=1)),
+                                     (action, action + timedelta(days=7)))):
+            raise ValueError("Incomplete rights correction references")
     if missing:
         raise ValueError("Corporate-action API reference unavailable")
     path = lake.root / "references/prices-api.parquet"
@@ -157,6 +223,10 @@ class DailyUpdate:
             listed_through = max(last for _, last, _ in options_files)
             catalog[OPTIONS_225] = [item for _, _, item in options_files]
             starts = {OPTIONS_225: options_start}
+            source_catalog = catalog
+            catalog = {name: list(items) for name, items in source_catalog.items()}
+            self.result["retained_december_archives"] = retain_december_archives(
+                catalog, lake, self.baseline["files"], start, end)
             pending = pipe.bulk_pending(catalog, start, end, starts=starts)
             self.result.update({"start": start, "end": end, "expected_session": expected,
                                 "catalog_files": sum(map(len, catalog.values())),
@@ -286,7 +356,7 @@ class DailyUpdate:
                                                           "listed_through": listed_through}}
             lake.save()
             stage = time.monotonic()
-            for name, files in catalog.items():
+            for name, files in source_catalog.items():
                 atomic(self.root / f"reports/catalog-{name}.json", canonical(files))
             outcome = pipe.bulk(INCREMENTAL_DATASETS, start, end, max_files=self.maximum,
                                 catalog=catalog, restore_raw=self.storage.restore_file,
@@ -340,11 +410,11 @@ class DailyUpdate:
             self.result["timings"]["acquire"] = time.monotonic() - stage
             price_work = [p for p in pending if p["dataset"] == "prices"]
             if price_work or price_days or not (self.root / "references/prices-api.parquet").exists():
-                scopes = [bulk_dates(p["Key"]) for p in price_work]
+                scopes, corrections = price_reference_work(lake, price_work)
                 dates = price_days + [d for scope in scopes if scope for d in scope if start <= str(d) <= end]
                 reference_start = str(min(dates) - timedelta(days=7)) if dates else str(
                     date.fromisoformat(latest) - timedelta(days=35))
-                refresh_references(self.client, lake, max(start, reference_start), end)
+                refresh_references(self.client, lake, max(start, reference_start), end, corrections)
             stage = time.monotonic()
             build(lake)
             self.result["timings"]["build"] = time.monotonic() - stage

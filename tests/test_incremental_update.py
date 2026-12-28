@@ -10,10 +10,11 @@ import pyarrow.parquet as pq
 import pytest
 from moto import mock_aws
 
+from japan_swing_market import daily_update
 from japan_swing_market.catalog import DATASETS, DEFAULT_DATASETS, OPTIONS_225, OPTIONS_225_COLUMNS
 from japan_swing_market.client import APIError
-from japan_swing_market.daily_update import DailyUpdate, compare_clean, data_signature
-from japan_swing_market.lake import Lake, digest, normalize, table, write_parquet
+from japan_swing_market.daily_update import DailyUpdate, compare_clean, data_signature, retain_december_archives
+from japan_swing_market.lake import Lake, canonical, digest, normalize, table, write_parquet
 from japan_swing_market.pipeline import Pipeline, days
 from japan_swing_market.quality_cache import CACHE_PATH
 from japan_swing_market.report import report
@@ -22,6 +23,50 @@ from japan_swing_market.storage import Storage
 
 
 DAY = "2026-11-13"
+
+
+@pytest.mark.parametrize("name,month,batch", [
+    ("prices", "202611", "2026-12-28T03:26:38+00:00"),
+    ("margin", "202609", "2026-12-28T02:36:31+00:00"),
+])
+def test_reissue_preserves_only_existing_covered_inputs(tmp_path, monkeypatch, name, month, batch):
+    lake = Lake(tmp_path)
+    key = f"{name}_{month}.csv.gz"
+    first = f"{month[:4]}-{month[4:]}-01"
+    last = first[:-2] + "30"
+    original = dict(Key=key, LastModified="2026-12-01T01:00:00+00:00", Size=99)
+    old = dict(file=original, raw="raw/old", start=first, end=last)
+    lake.state["bulk"][digest(canonical({"dataset": name, "key": key}))] = old
+    files = {"raw/old", f"clean/{name}/{first[:7]}.parquet"}
+    start, end = "2016-12-28", "2026-12-28"
+    reissue = dict(original, LastModified=batch, Size=88)
+    monkeypatch.setattr(daily_update, "REISSUES", {daily_update.reissue_fingerprint(reissue)})
+    new = dict(reissue, Key=f"{name}_20261228.csv.gz")
+    catalog = {name: [reissue, new]}
+    assert retain_december_archives(catalog, lake, files, start, end) == {name: 1}
+    assert Pipeline(None, lake).bulk_pending(catalog, start, end) == [dict(new, dataset=name)]
+    correction = dict(reissue, LastModified="2026-12-28T04:00:00+00:00")
+    assert not retain_december_archives({name: [correction]}, lake, files, start, end)
+    assert not retain_december_archives({name: [dict(reissue, Size=90)]}, lake, files, start, end)
+    for missing in files:
+        assert not retain_december_archives({name: [reissue]}, lake, files - {missing}, start, end)
+    old["end"] = first
+    assert not retain_december_archives({name: [reissue]}, lake, files, start, end)
+    assert old["file"] == original
+
+
+def test_rights_correction_requires_exact_bytes_and_release(tmp_path):
+    lake = Lake(tmp_path)
+    key = "prices_201705.csv.gz"
+    item = dict(Key=key, LastModified="2026-12-28T03:26:40+00:00")
+    fingerprint = next(iter(daily_update.RIGHTS_CORRECTIONS))
+    entry = {"raw": f"raw/prices/{fingerprint}.csv-gzip.gz"}
+    lake.state["bulk"][digest(canonical({"dataset": "prices", "key": key}))] = entry
+    assert daily_update.price_reference_work(lake, [item]) == ([], [("87370", "2017-05-18")])
+    later = dict(item, LastModified="2026-12-29T03:26:40+00:00")
+    assert daily_update.price_reference_work(lake, [later])[1] == []
+    entry["raw"] = "raw/prices/changed.csv-gzip.gz"
+    assert daily_update.price_reference_work(lake, [item])[1] == []
 
 
 def price(code="86970", close=100):
