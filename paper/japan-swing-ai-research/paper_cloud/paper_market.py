@@ -17,6 +17,66 @@ JST = ZoneInfo("Asia/Tokyo")
 SCHEMA = sha256(Path(__file__).with_name("schema.json").read_bytes()).hexdigest()
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 
+# SHA of the public projection code. The input manifest and all data fingerprints remain private.
+GENERATOR = "c4a92034c57189316db47e2eba2c4cfcae1e7bc3d9219c3911e987150e0ef473"
+COLUMNS = {
+    "prices": "AdjFactor C Code Date ExRT H L LL MktCap O UL Va Vo _observed_at".split(),
+    "master": "CoName CoNameEn Code Date Mkt MktNm Mrgn MrgnNm ProdCat S17 S17Nm S33 S33Nm ScaleCat _observed_at".split(),
+    "valuation": ["Date", "Code", "MktCap", "PBR"],
+}
+
+
+def physical_contract(selected, detail, snapshot):
+    """An optional projection only changes transport. The exchange months and source pins are immutable."""
+    proposed = detail.get("projection")
+    if proposed is None:
+        return {}, "original"
+    if (not isinstance(proposed, dict) or type(proposed.get("version")) is not int
+            or proposed["version"] != 1 or proposed.get("market_sha256") != snapshot
+            or proposed.get("generator") != GENERATOR or not HEX.fullmatch(GENERATOR)
+            or not isinstance(proposed.get("files"),dict) or not isinstance(detail.get("details"),dict)):
+        return {}, "invalid"
+    offered = proposed["files"]
+    expected = {}
+    for key, pin in detail["files"].items():
+        match = re.fullmatch(r"clean/(master|prices|valuation)/(\d{4}-\d{2})\.parquet", key)
+        if not match:
+            continue
+        group, month = match.groups()
+        if group != "valuation" and month >= "2024-01":
+            continue
+        row = offered.get(key)
+        original = detail["details"].get(key)
+        allowed = [COLUMNS[group]]
+        if group=="prices":
+            allowed.append(COLUMNS[group][:-1]+["_mktcap_observed_at","_mktcap_row_hash","_observed_at"])
+        if (not isinstance(row, dict) or set(row)!={"columns","rows","size","sha256","source_sha256"}
+                or not isinstance(original, dict) or row.get("source_sha256") != pin
+                or not isinstance(row.get("sha256"), str) or not HEX.fullmatch(row["sha256"])
+                or row["sha256"] == pin or type(row.get("rows")) is not int or row["rows"] <= 0
+                or type(original.get("rows")) is not int or original["rows"] != row["rows"]
+                or type(row.get("size")) is not int or type(original.get("size")) is not int
+                or not 0 < row["size"] < original["size"] or row.get("columns") not in allowed):
+            return {}, "invalid"
+        expected[key] = row
+    if set(offered) != set(expected) or len({r["sha256"] for r in expected.values()}) != len(expected):
+        return {}, "invalid"
+    return {key: row for key,row in expected.items() if key in selected}, "verified"
+
+
+def inspect_columns(db, path, row, month=None):
+    schema = db.execute("describe select * from read_parquet(?)", [str(path)]).fetchall()
+    numeric = {"AdjFactor","C","H","L","O","Va","Vo","PBR"}
+    if "PBR" in row["columns"]:
+        numeric.add("MktCap")
+    types = ["DATE" if n=="Date" else "DOUBLE" if n in numeric else "VARCHAR" for n in row["columns"]]
+    if [x[0] for x in schema] != row["columns"] or [x[1] for x in schema] != types:
+        raise ValueError("Projected market columns are inconsistent")
+    count, dated, first, last = db.execute(
+        "select count(*), count(Date), min(Date), max(Date) from read_parquet(?)", [str(path)]).fetchone()
+    if count != row["rows"] or count != dated or (month and not (str(first)[:7] == str(last)[:7] == month)):
+        raise ValueError("Projected row count or month mismatch")
+
 
 def code_version(*, live=False):
     code=os.getenv("PAPER_CODE_SHA","")
@@ -187,42 +247,76 @@ def market_files(market, archive, work, *, calendar_only=False):
     if not selected or "state.json" not in selected or any(files.get(k)!=v for k,v in selected.items()):
         raise ValueError("Projection includes unknown or changed objects")
     marker = archive / ".remote.json"
-    previous = json.loads(marker.read_bytes()).get("materialized", {}) if marker.exists() else {}
+    prior = json.loads(marker.read_bytes()) if marker.exists() else {}
+    previous = prior.get("materialized", {})
+    if previous and not old:
+        raise ValueError("Unpinned input cache")
     if set(previous) - set(selected):
         # A prior stage loaded a wider selection. Retain its still-pinned history.
-        for key,dig in previous.items():
-            if files.get(key)!=dig:
+        for key in previous:
+            if key not in files or prior["files"].get(key)!=files[key]:
                 raise ValueError("Unexpected stale market file")
-            selected.setdefault(key,dig)
-    changed = {}
+            selected.setdefault(key,files[key])
+    compact, transport = physical_contract(selected, detail if source=="paper-market" else {}, snapshot)
+    if old and old.get("mode") != "calendar" and not old.get("projected_files"):
+        compact, transport = {}, "original"
+    physical = {key:compact[key]["sha256"] if key in compact else h for key,h in selected.items()}
+    if any(physical.get(key)!=dig for key,dig in previous.items()):
+        raise ValueError("Physical input version changed within the same paper session")
+    columns = {row["sha256"]:row for row in compact.values()}
+    if set(columns) & set(selected.values()):
+        raise ValueError("Projected and original object names overlap")
+    attempts = []
     local = {}
-    for key,dig in selected.items():
-        file = archive / key
-        if file.is_file() and previous.get(key)==dig and digest_file(file)==dig:
-            local[dig]=file
-        else:
-            changed[key]=dig
     with TemporaryDirectory(dir=archive.parent) as tmp:
         folder = Path(tmp)
-        def download(dig):
-            path = folder/dig
-            market.download_file(BUCKET, f"{MARKET_PREFIX}/blobs/{dig}", str(path))
-            if digest_file(path)!=dig:
-                raise ValueError("Market input checksum mismatch")
-            return path.stat().st_size
-        unique = sorted(set(changed.values())-local.keys())
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            size = sum(pool.map(download, unique))
-        state = files["state.json"]
-        checkpoint(local.get(state,folder/state), target)
+        def transfer(objects):
+            changed = {}
+            for key,dig in objects.items():
+                path = archive / key
+                if previous.get(key)==dig and path.is_file() and digest_file(path)==dig:
+                    local[dig]=path
+                else:
+                    changed[key]=dig
+            def download(dig):
+                path = folder/dig
+                projected = dig in columns
+                name = f"paper-market/columns/{dig}.parquet" if projected else f"blobs/{dig}"
+                try:
+                    market.download_file(BUCKET, f"{MARKET_PREFIX}/{name}", str(path))
+                    if digest_file(path)!=dig or (projected and path.stat().st_size!=columns[dig]["size"]):
+                        raise ValueError("Market input checksum or length mismatch")
+                    local[dig]=path
+                finally:
+                    attempts.append(path.stat().st_size if path.is_file() else 0)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(download, sorted(set(changed.values())-local.keys())))
+            return changed
         import sys
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
         try:
             from research_workspace import temporary_duckdb
         finally:
             sys.path.pop(0)
+        import duckdb
         with temporary_duckdb(threads=1) as db:
-            paths=[str(local.get(h,folder/h)) for k,h in selected.items() if k.startswith("clean/calendar/")]
+            changed = transfer({key:h for key,h in physical.items() if key not in compact})
+            if compact:
+                try:
+                    pending = transfer({key:physical[key] for key in compact})
+                    for key,row in compact.items():
+                        inspect_columns(db,local[physical[key]],row,Path(key).stem)
+                    changed.update(pending)
+                except (OSError,ValueError,ClientError,BotoCoreError,duckdb.Error) as exc:
+                    if old and old.get("projected_files"):
+                        raise ValueError("Cannot replace already pinned projected data") from exc
+                    changed.update(transfer({key:selected[key] for key in compact}))
+                    physical = selected.copy()
+                    compact, transport = {}, "recovered"
+                    print("Reverted to original checked inputs.",type(exc).__name__,flush=True)
+            state = files["state.json"]
+            checkpoint(local[state], target)
+            paths=[str(local[h]) for k,h in selected.items() if k.startswith("clean/calendar/")]
             through = db.execute("select max(Date) from read_parquet(?) where Date<=? and HolDiv in ('1','2')",
                                  [paths,target]).fetchone()[0]
         if str(through)!=last_session:
@@ -240,13 +334,15 @@ def market_files(market, archive, work, *, calendar_only=False):
             except OSError:
                 shutil.copyfile(source_path, staged)
             staged.replace(path)
-    # The immutable market receipt remains byte-for-byte identical for all existing readers.
-    marker.write_bytes(canonical({"etag":etag, "files":selected if calendar_only else files, "materialized":selected}))
+    # Source receipts are never rewritten to a projected hash. Keep the checked local identity separately.
+    marker.write_bytes(canonical({"etag":etag, "files":selected if calendar_only else files, "materialized":physical}))
     pin = work/"market.json"
     pin.write_bytes(raw)
+    size = sum(attempts)
     info = dict(**code_version(),phase=phase, target=target, through=last_session, snapshot=snapshot, projection=logical, schema=SCHEMA,
                 source=source, mode=mode, selected=sha256(canonical(selected)).hexdigest(),
-                paths=len(selected), fetches=len(unique), bytes=size)
+                physical=sha256(canonical(physical)).hexdigest(),transport=transport,projected_files=len(compact),
+                generator=GENERATOR if compact else None,paths=len(selected), fetches=len(attempts), bytes=size)
     (work/"paper-input.json").write_bytes(canonical(info))
-    print("Paper market projection verified", mode, len(selected), "files", len(unique), "reads", size, "bytes",flush=True)
+    print("Paper market projection verified", mode, len(selected), "files", len(attempts), "reads", size, "bytes",flush=True)
     return pin
