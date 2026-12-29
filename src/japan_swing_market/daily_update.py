@@ -12,7 +12,6 @@ import time
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -23,7 +22,7 @@ from .lake import Lake, atomic, canonical, digest, iso, now
 from .pipeline import Pipeline, bulk_dates, days
 from .meter import Meter, get
 from .vintage import repeat_evidence
-from . import partial_quality
+from . import integrity, partial_quality
 from .reference_delta import CACHE as PRICE_INDEX, REFERENCE, refresh_references, reconcile_prices
 from .research import MATERIALIZED, build as build_research, connect, derived_stale
 
@@ -271,11 +270,10 @@ class DailyUpdate:
             verified = (previous.get("data_signature") == data_signature(self.baseline["files"])
                         and previous.get("quality_sha") == digest((self.root / "reports/latest.json").read_bytes())
                         and not derived_stale(lake) and not lake.state.get("incremental_pending"))
-            audit_date = previous.get("full_integrity_at")
-            audit_due = (not audit_date or
-                         (self.today - datetime.fromisoformat(audit_date).astimezone(
-                             ZoneInfo("Asia/Tokyo")).date()).days >= 7)
+            audit = integrity.plan(self.baseline["files"], self.baseline.get("integrity"), self.today)
+            audit_due = audit.due
             self.result["integrity_audit_due"] = audit_due
+            self.result["raw_audit_due"] = audit.raw
             self.result["preflight_checks"] = {
                 "fresh": fresh, "quality": quality,
                 "data_signature_matches": previous.get("data_signature") == data_signature(
@@ -377,11 +375,11 @@ class DailyUpdate:
             elif not quality or not all(self.result["preflight_checks"][k] for k in (
                     "data_signature_matches", "quality_sha_matches")) or derived_stale(lake):
                 raise ValueError("Unverified baseline, explicit repair required")
+            self.result["audit"] = integrity.verify(self.storage, audit)
             self.storage.begin_update(reason)
             self.result.update(restore_mode="full" if reason else "partial", full_reason=reason)
             if reason:
-                self.storage.ensure(p for p in base if audit_due or (
-                    not p.startswith("raw/") and p not in MATERIALIZED))
+                self.storage.ensure(p for p in base if not p.startswith("raw/") and p not in MATERIALIZED)
             else:
                 self.storage.ensure(p for p in base if p.startswith("quarantine/"))
             self.storage.replace_files([
@@ -499,7 +497,8 @@ class DailyUpdate:
                 "version": 1, "completed_at": now(), "end": end,
                 "data_signature": data_signature(files),
                 "quality_sha": digest((self.root / "reports/latest.json").read_bytes()),
-                "full_integrity_at": now() if audit_due else audit_date,
+                # Legacy readers must never treat a Clean-only audit as full Raw verification.
+                "full_integrity_at": now() if audit.raw else previous.get("full_integrity_at"),
                 "closed_financials": closed_financials,
             }
             lake.state.pop("incremental_pending", None)
@@ -564,7 +563,8 @@ class DailyUpdate:
         response, published = get(self.storage, "latest.json")
         remote = json.loads(published)
         marker = json.loads(self.storage.marker.read_text())
-        if (remote["files"] != marker["files"] or response["ETag"] != marker["etag"]
+        if (digest(published) != marker["snapshot"] or remote["files"] != marker["files"]
+                or response["ETag"] != marker["etag"]
                 or remote.get("history") != marker.get("history")):
             raise ValueError("Published snapshot changed")
         if any(remote["files"].get(p) != sha for p, sha in self.baseline["files"].items()

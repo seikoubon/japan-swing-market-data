@@ -104,11 +104,12 @@ class Meter:
 
     @contextmanager
     def timed(self, label):
-        started = time.monotonic()
+        # Short transforms can be below the Windows monotonic clock resolution.
+        started = time.perf_counter()
         try:
             yield
         finally:
-            self.clock[label] += time.monotonic() - started
+            self.clock[label] += time.perf_counter() - started
 
     @contextmanager
     def transfer(self, op):
@@ -187,6 +188,7 @@ class Meter:
             requested_members=len(self.requested),
             verified_members=len(job.storage.restored),
             quality_reuse=result.get("quality_reuse"),
+            integrity_audit=result.get("audit"),
             recomputed=result.get("recomputed"),
             large_read=traffic["read_bytes"] > 100_000_000 and not why,
             peak_rss_bytes=system_peak,

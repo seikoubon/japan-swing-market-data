@@ -2,7 +2,8 @@ import csv
 import gzip
 import io
 import json
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import boto3
 import pyarrow as pa
@@ -10,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from moto import mock_aws
 
-from japan_swing_market import daily_update
+from japan_swing_market import daily_update, integrity
 from japan_swing_market.catalog import DATASETS, DEFAULT_DATASETS, OPTIONS_225, OPTIONS_225_COLUMNS
 from japan_swing_market.client import APIError
 from japan_swing_market.daily_update import DailyUpdate, compare_clean, data_signature, retain_december_archives
@@ -120,6 +121,17 @@ class Feed:
         return self.payload(name)
 
 
+def certify_seed(storage):
+    """Make the fixture's simulated audit date carry real verified object evidence."""
+    stamp = Lake(storage.root).state["incremental_update"]["full_integrity_at"]
+    day = datetime.fromisoformat(stamp).astimezone(ZoneInfo("Asia/Tokyo")).date()
+    parent = storage.open_snapshot()
+    integrity.verify(storage, integrity.plan(parent["files"], parent.get("integrity"), day))
+    storage.begin_update("weekly_integrity")
+    storage.push()
+    storage.open_snapshot()
+
+
 def seed(tmp_path, s3, feed):
     storage = Storage(tmp_path / "seed", client=s3, bucket="market-test")
     storage.pull(allow_empty=True)
@@ -143,6 +155,7 @@ def seed(tmp_path, s3, feed):
         "full_integrity_at": "2026-11-13T23:00:00+00:00"}
     lake.save()
     storage.push()
+    certify_seed(storage)
     feed.downloads.clear()
     feed.api_calls.clear()
     return storage
@@ -558,6 +571,7 @@ def test_integrity_interval_uses_japanese_calendar_day(remote, today, status):
     lake.state["incremental_update"]["full_integrity_at"] = "2026-11-07T21:17:00+00:00"
     lake.save()
     seeded.push()
+    certify_seed(seeded)
     assert DailyUpdate(worker, feed, today).run()["status"] == status
 
 
@@ -574,3 +588,33 @@ def test_unavailable_calendar_is_not_assumed_to_be_a_holiday(remote):
     feed.pages = broken
     with pytest.raises(ValueError, match="Calendar range is incomplete"):
         DailyUpdate(worker, feed, "2026-11-14").run()
+
+
+def test_seventh_day_and_legacy_full_audit_produce_same_business_result(remote):
+    seeded, worker, feed = remote
+    before = seeded._marker()["files"]
+    historical = {p for p in before if p.startswith("raw/")}
+    weekly = DailyUpdate(worker, feed, "2026-11-21", end=DAY, mode="shadow").run()
+    assert weekly["audit"]["weekly"] and not weekly["audit"]["raw"]
+    # New receipts may create raw/ on either run. Compare restored historical paths only.
+    assert historical and historical.isdisjoint(worker.restored)
+    # An older publisher carries identical inputs, but no byte-proof for Raw.
+    seeded.push()
+    assert seeded._marker()["files"] == before
+    other = Storage(worker.root.parent / "full", client=worker.s3, bucket=worker.bucket)
+    full = DailyUpdate(other, feed, "2026-11-21", end=DAY, mode="shadow").run()
+    assert full["audit"]["raw"] and historical <= other.restored
+    for key in ("status", "inventory", "quality_errors", "semantic_comparison", "expected_session"):
+        assert weekly[key] == full[key]
+    def business_rows(storage):
+        result = {}
+        for path in (storage.root / "clean").rglob("*.parquet"):
+            table = pq.read_table(path)
+            # The same feed is acquired at different wall-clock times.
+            result[path.relative_to(storage.root)] = table.select(
+                [name for name in table.column_names if name != "_observed_at"])
+        return result
+
+    left, right = business_rows(worker), business_rows(other)
+    assert left and left.keys() == right.keys()
+    assert all(left[path].equals(right[path]) for path in left)

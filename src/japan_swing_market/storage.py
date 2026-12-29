@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 
 import boto3
-from . import vintage
+from . import integrity, vintage
 from botocore.exceptions import ClientError
 from botocore.config import Config
 
@@ -39,6 +39,8 @@ class Storage:
     def _reset(self):
         self._pin = None
         self._original = {}
+        self.remote_verified = {}
+        self.audit_ready = None
         self.restored = set()
         self.changed = {}
         self._replace = set()
@@ -117,7 +119,8 @@ class Storage:
         self.manifest_bytes = len(body)
         snapshot = json.loads(body)
         marker = {"etag": response["ETag"], "files": snapshot["files"], "preserve_raw": True,
-                  "history": snapshot.get("history"), "snapshot": digest(body)}
+                  "history": snapshot.get("history"), "snapshot": digest(body),
+                  "integrity": snapshot.get("integrity")}
         # Runner retries can reuse a directory. Never attach the preceding
         # failed attempt's journal to the newly pinned snapshot.
         marker["journal"] = vintage.new_journal()
@@ -142,7 +145,7 @@ class Storage:
             raise ValueError("Unsafe remote manifest path")
         return path
 
-    def restore(self, relatives):
+    def restore(self, relatives, *, audit=False):
         """Restore only named members of the pinned snapshot, checking cached bytes too."""
         marker = self._marker()
         started = time.monotonic()
@@ -153,19 +156,32 @@ class Storage:
         for relative in sorted(requested):
             sha = marker["files"][relative]
             path = self.safe_path(relative)
-            if path.exists() and digest(path.read_bytes()) == sha:
+            if path.exists() and (not audit or sha in self.remote_verified) and digest(path.read_bytes()) == sha:
                 continue
             if self.incremental and relative in self.restored:
                 raise ValueError("Cannot restore over a local change")
             tasks.setdefault(sha, []).append(path)
 
+        if audit:
+            # An alias of a blob already fetched in this run needs no second GET.
+            # Check both provenance and current local content before reusing it.
+            for source in self.restored:
+                sha = marker["files"][source]
+                if sha in tasks and sha in self.remote_verified:
+                    body = self.safe_path(source).read_bytes()
+                    if digest(body) == sha:
+                        for alias in tasks.pop(sha):
+                            atomic(alias, body)
+
         completed = self.progress("pull", len(tasks))
+        checked = {}
 
         def restore_blob(task):
             sha, paths = task
             data = get(self, f"blobs/{sha}")[1]
             if digest(data) != sha:
                 raise ValueError("Remote checksum mismatch")
+            checked[sha] = len(data)
             for path in paths:
                 atomic(path, data)
             completed(len(data))
@@ -174,6 +190,7 @@ class Storage:
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             transferred_bytes = sum(pool.map(restore_blob, tasks.items()))
         count = len(tasks)
+        self.remote_verified.update(checked)
         self.restored.update(requested)
         self.metrics = {
             "operation": "pull",
@@ -291,8 +308,11 @@ class Storage:
             # Empty companion parquets in particular often share an existing
             # content ID. Verify only newly referenced IDs, not the whole archive.
             for sha in tasks.keys() & set(old["files"].values()):
-                if digest(get(self, f"blobs/{sha}")[1]) != sha:
-                    raise ValueError("Existing object checksum mismatch")
+                if sha not in self.remote_verified:
+                    existing = get(self, f"blobs/{sha}")[1]
+                    if digest(existing) != sha:
+                        raise ValueError("Existing object checksum mismatch")
+                    self.remote_verified[sha] = len(existing)
                 del tasks[sha]
         completed = self.progress("push", len(tasks))
 
@@ -303,6 +323,7 @@ class Storage:
                 raise ValueError("Local file changed during publication")
             if self.incremental:
                 vintage.create_checked(self, f"blobs/{sha}", data)
+                self.remote_verified[sha] = len(data)
             else:
                 put(self, f"blobs/{sha}", data)
             completed(len(data))
@@ -317,6 +338,8 @@ class Storage:
             document["parent"] = old["snapshot"]
         if checkpoint:
             document["checkpoint"] = "raw_only"
+        elif proof := integrity.publication(self, manifest):
+            document["integrity"] = proof
         if head:
             document["history"] = head
         snapshot = canonical(document)
@@ -345,7 +368,10 @@ class Storage:
         ))
         local = canonical({"etag": response["ETag"], "files": manifest, "partial_clean": incomplete,
                            "preserve_raw": partial, "history": head, "snapshot": digest(snapshot),
+                           "integrity": document.get("integrity"),
                            "journal": old.get("journal"), "pinned_at": now()})
+        self.audit_ready = None
+        self.remote_verified.clear()
         self._pin = digest(local)
         self._original = dict(manifest)
         atomic(self.marker, local)
