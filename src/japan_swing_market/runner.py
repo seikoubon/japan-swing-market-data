@@ -16,6 +16,7 @@ from .catalog import INCREMENTAL_DATASETS
 from .client import Client
 from .daily_update import DailyUpdate
 from .lake import incremental_target_date
+from .meter import activity
 from .storage import Storage
 
 
@@ -69,6 +70,10 @@ def public_evidence(mode, run):
     }
     if run.get("valuation_degraded") is True:
         evidence["valuation_degraded"] = True
+    if run.get("measurement_saved") is False:
+        evidence["measurement_saved"] = False
+    if mode == "daily":
+        evidence.update(activity(run))
     return evidence
 
 
@@ -82,9 +87,11 @@ def main():
         return 0
     try:
         with TemporaryDirectory(prefix="market-lake-", dir=os.environ.get("RUNNER_TEMP")) as work:
-            base = Path(work)
             attempts = 3 if args.mode == "daily" else 1
             for attempt in range(attempts):
+                # Never combine uncommitted local files from a previous attempt
+                # with a newer remote generation. Checkpoints are in R2.
+                base = Path(work) / str(attempt)
                 result = subprocess.run(
                     [sys.executable, "-m", __spec__.name, args.mode, "--engine-root", str(base)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -96,7 +103,10 @@ def main():
             else:
                 raise RuntimeError("Market job failed")
             run = json.loads((base / "reports/incremental-update.json").read_bytes())
-            print(json.dumps(public_evidence(args.mode, run)), flush=True)
+            evidence = public_evidence(args.mode, run)
+            print(json.dumps(evidence), flush=True)
+            if evidence.get("paper_status") == "failed":
+                print("::warning::Derived market dataset unavailable. Source market unchanged.", flush=True)
     except Exception:
         print("Market job failed. Check the configured access and private snapshot.", file=sys.stderr)
         return 1

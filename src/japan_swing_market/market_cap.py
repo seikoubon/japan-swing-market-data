@@ -75,6 +75,12 @@ def health(con, first, last, *, universe):
             row = counts.setdefault(str(day), {"buckets": [0] * 5, "large_missing_or_small": 0})
             row["buckets"][band] = count
             row["large_missing_or_small"] += reference
+        days[definition] = counts
+    return evaluate(days)
+
+
+def evaluate(days):
+    for definition, counts in days.items():
         previous = []
         for day, row in counts.items():
             missing, *valid = row["buckets"]
@@ -91,5 +97,4 @@ def health(con, first, last, *, universe):
                 missing_rate_jump=bool(expected and len(previous) >= 3 and rate - baseline >= 0.05),
             )
             previous.append(rate)
-        days[definition] = counts
     return days

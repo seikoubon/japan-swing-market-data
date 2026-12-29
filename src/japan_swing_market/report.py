@@ -42,6 +42,10 @@ def options_quality(con, inventory, scope):
 
 def report(lake, *, use_row_cache=False, timings=None):
     timings = {} if timings is None else timings
+    if getattr(lake, "partial_clean", False) and not lake.storage:
+        from .partial_quality import check
+
+        return check(lake, lake.remote_raw, timings=timings, reread=True)
     generated_at = now()
     as_of = datetime.now(ZoneInfo("Asia/Tokyo")).date()
     started = perf_counter()
@@ -60,50 +64,13 @@ def report(lake, *, use_row_cache=False, timings=None):
     }
     summary.update(summarize_clean_rows(lake, as_of, timings, use_cache=use_row_cache))
     started = perf_counter()
-    isolated = {p.replace("\\", "/") for paths in lake.state.get("quarantine", {}).values() for p in paths}
-    seen_isolated = set()
-    for relative in sorted(isolated):
-        for row in pq.read_table(lake.root / relative).to_pylist():
-            dataset = relative.split("/")[1]
-            key = (dataset, row["_row_hash"])
-            if key in seen_isolated:
-                continue
-            seen_isolated.add(key)
-            summary["quarantined_records"] += 1
-            if len(summary["quarantine_examples"]) < 100:
-                summary["quarantine_examples"].append(
-                    {
-                        "code": row["Code"],
-                        "dataset": dataset,
-                        "date": str(row[DATASETS[dataset].date]),
-                        "disclosure_number": row.get("DiscNo"),
-                        "scheduled_date": str(row.get("SchDate")),
-                        "reason": row["_quality_reason"],
-                        "period_start": str(row.get("CurPerSt")),
-                        "period_end": str(row.get("CurPerEn")),
-                        "document_type": row.get("DocType"),
-                        "path": relative,
-                    }
-                )
-    summary["warnings"] += summary["quarantined_records"]
+    quarantine(lake, summary)
     timings["quarantine"] = perf_counter() - started
     started = perf_counter()
     con = connect(lake)
     if lake.files("master") and lake.files("prices"):
         # Check only dates with complete, unscoped price/master acquisitions.
-        complete = {n: set() for n in ("master", "prices")}
-        for entry in lake.state["requests"].values():
-            n, params = entry["dataset"], entry["params"]
-            if n in complete and "date" in params and "code" not in params:
-                complete[n].add(params["date"])
-        for entry in lake.state["bulk"].values():
-            n = entry["dataset"]
-            if n in complete:
-                from .pipeline import bulk_dates
-
-                scope = bulk_dates(entry["file"]["Key"])
-                complete[n].update(str(d) for d in scope or [] if entry["start"] <= str(d) <= entry["end"])
-        comparable = sorted(complete["master"] & complete["prices"])
+        comparable = comparable_days(lake)
         if comparable:
             con.execute("CREATE TEMP TABLE comparable(day DATE)")
             con.executemany("INSERT INTO comparable VALUES (?)", [(d,) for d in comparable])
@@ -131,61 +98,17 @@ def report(lake, *, use_row_cache=False, timings=None):
                 [planned["start"], planned["end"]],
             ).fetchall()
         ]
-        summary["coverage_gaps"] = {}
-        summary["coverage_exceptions"] = []
-        for name in planned["datasets"]:
-            if name not in {"prices", "master", "indices", "valuation", "short_ratio"}:
-                continue
-            found = (
-                {
-                    r[0]
-                    for r in con.execute(f'SELECT DISTINCT "{DATASETS[name].date}" FROM "{name}"').fetchall()
-                }
-                if lake.files(name)
-                else set()
-            )
-            gaps = sorted(set(business) - found)
-            # Provider explicitly documents this one absent session. Never infer
-            # exceptions from an empty response or from arbitrary missing dates.
-            halted = date(2020, 10, 1)
-            if name == "short_ratio" and halted in gaps:
-                summary["coverage_exceptions"].append(
-                    {
-                        "dataset": name,
-                        "date": str(halted),
-                        "reason": "documented_exchange_wide_trading_halt",
-                        "source": "https://jpx-jquants.com/ja/spec/mkt-short-ratio",
-                    }
-                )
-                gaps.remove(halted)
-            summary["coverage_gaps"][name] = [str(d) for d in gaps]
-            # Partial backfill is visibly incomplete, without preventing resumable checkpoint publication.
-        if options := planned.get(OPTIONS_225):
-            details = options_quality(con, counts[OPTIONS_225], options)
-            summary[OPTIONS_225] = details
-            summary["coverage_gaps"][OPTIONS_225] = details["missing_sessions"]
-            summary["errors"] += details["duplicate_keys"] + len(details["unexpected_sessions"])
-            summary["warnings"] += details["iv_missing"]
-        summary["coverage_complete"] = not any(summary["coverage_gaps"].values())
-        if planned.get("mode") in {"daily", "incremental"}:
-            failures = lake.state.get("valuation_daily_failures", {})
-            summary["valuation_daily_failures"] = {
-                str(day): failures[str(day)] for day in sorted(business) if str(day) in failures
-            }
-            summary["coverage_complete"] &= not bool(summary["valuation_daily_failures"])
-            summary["core_coverage_complete"] = not any(
-                gaps for name, gaps in summary["coverage_gaps"].items() if name != "valuation"
-            )
-            if lake.files("prices"):
-                recent = max(planned["start"], str(date.fromisoformat(planned["end"]) - timedelta(days=21)))
-                universe = any(row[0] == "universe" for row in con.execute("SHOW TABLES").fetchall())
-                summary["market_cap_daily"] = health(con, recent, planned["end"], universe=universe)
-            summary["valuation_degraded"] = bool(
-                summary["valuation_daily_failures"] or summary["coverage_gaps"].get("valuation")
-                or any(row["absent"] or row["concentrated"] or row["missing_rate_jump"]
-                       or row["reference_missing_or_small"]
-                       for row in summary.get("market_cap_daily", {}).get("net", {}).values())
-            )
+        def sessions(name):
+            if not lake.files(name):
+                return set()
+            return {r[0] for r in con.execute(f'SELECT DISTINCT "{DATASETS[name].date}" FROM "{name}"').fetchall()}
+
+        def cap_check(start, end):
+            universe = any(row[0] == "universe" for row in con.execute("SHOW TABLES").fetchall())
+            return health(con, start, end, universe=universe)
+
+        coverage(lake, summary, business, sessions,
+                 lambda scope: options_quality(con, counts[OPTIONS_225], scope), cap_check)
     if lake.files("prices"):
         latest = con.execute("SELECT max(Date) FROM prices").fetchone()[0]
         if latest and lake.files("calendar"):
@@ -200,6 +123,39 @@ def report(lake, *, use_row_cache=False, timings=None):
             }
     con.close()
     timings["coverage_freshness"] = perf_counter() - started
+    return save_report(lake, summary)
+
+
+def quarantine(lake, summary):
+    isolated = {p.replace("\\", "/") for paths in lake.state.get("quarantine", {}).values() for p in paths}
+    seen_isolated = set()
+    for relative in sorted(isolated):
+        for row in pq.read_table(lake.root / relative).to_pylist():
+            dataset = relative.split("/")[1]
+            key = (dataset, row["_row_hash"])
+            if key in seen_isolated:
+                continue
+            seen_isolated.add(key)
+            summary["quarantined_records"] += 1
+            if len(summary["quarantine_examples"]) < 100:
+                summary["quarantine_examples"].append(
+                    {
+                        "code": row["Code"],
+                        "dataset": dataset,
+                        "date": str(row[DATASETS[dataset].date]),
+                        "disclosure_number": row.get("DiscNo"),
+                        "scheduled_date": str(row.get("SchDate")),
+                        "reason": row["_quality_reason"],
+                        "period_start": str(row.get("CurPerSt")),
+                        "period_end": str(row.get("CurPerEn")),
+                        "document_type": row.get("DocType"),
+                        "path": relative,
+                    }
+                )
+    summary["warnings"] += summary["quarantined_records"]
+
+
+def save_report(lake, summary):
     atomic(lake.root / "reports" / "latest.json", canonical(summary))
     lines = [
         "# Data quality",
@@ -224,3 +180,71 @@ def report(lake, *, use_row_cache=False, timings=None):
     atomic(lake.root / "reports" / "latest.md", "\n".join(lines).encode())
     return summary
 
+
+
+
+def coverage(lake, summary, business, sessions, option_check, cap_check):
+    planned = summary["scope"]
+    summary["coverage_gaps"] = {}
+    summary["coverage_exceptions"] = []
+    for name in planned["datasets"]:
+        if name not in {"prices", "master", "indices", "valuation", "short_ratio"}:
+            continue
+        found = sessions(name)
+        gaps = sorted(set(business) - found)
+        # Provider explicitly documents this one absent session. Never infer
+        # exceptions from an empty response or from arbitrary missing dates.
+        halted = date(2020, 10, 1)
+        if name == "short_ratio" and halted in gaps:
+            summary["coverage_exceptions"].append(
+                {
+                    "dataset": name,
+                    "date": str(halted),
+                    "reason": "documented_exchange_wide_trading_halt",
+                    "source": "https://jpx-jquants.com/ja/spec/mkt-short-ratio",
+                }
+            )
+            gaps.remove(halted)
+        summary["coverage_gaps"][name] = [str(d) for d in gaps]
+        # Partial backfill is visibly incomplete, without preventing resumable checkpoint publication.
+    if options := planned.get(OPTIONS_225):
+        details = option_check(options)
+        summary[OPTIONS_225] = details
+        summary["coverage_gaps"][OPTIONS_225] = details["missing_sessions"]
+        summary["errors"] += details["duplicate_keys"] + len(details["unexpected_sessions"])
+        summary["warnings"] += details["iv_missing"]
+    summary["coverage_complete"] = not any(summary["coverage_gaps"].values())
+    if planned.get("mode") in {"daily", "incremental"}:
+        failures = lake.state.get("valuation_daily_failures", {})
+        summary["valuation_daily_failures"] = {
+            str(day): failures[str(day)] for day in sorted(business) if str(day) in failures
+        }
+        summary["coverage_complete"] &= not bool(summary["valuation_daily_failures"])
+        summary["core_coverage_complete"] = not any(
+            gaps for name, gaps in summary["coverage_gaps"].items() if name != "valuation"
+        )
+        if "prices" in summary["inventory"]:
+            recent = max(planned["start"], str(date.fromisoformat(planned["end"]) - timedelta(days=21)))
+            summary["market_cap_daily"] = cap_check(recent, planned["end"])
+        summary["valuation_degraded"] = bool(
+            summary["valuation_daily_failures"] or summary["coverage_gaps"].get("valuation")
+            or any(row["absent"] or row["concentrated"] or row["missing_rate_jump"]
+                   or row["reference_missing_or_small"]
+                   for row in summary.get("market_cap_daily", {}).get("net", {}).values())
+        )
+
+
+
+def comparable_days(lake):
+    complete = {n: set() for n in ("master", "prices")}
+    for entry in lake.state["requests"].values():
+        n, params = entry["dataset"], entry["params"]
+        if n in complete and "date" in params and "code" not in params:
+            complete[n].add(params["date"])
+    for entry in lake.state["bulk"].values():
+        n = entry["dataset"]
+        if n in complete:
+            from .pipeline import bulk_dates
+            scope = bulk_dates(entry["file"]["Key"])
+            complete[n].update(str(d) for d in scope or [] if entry["start"] <= str(d) <= entry["end"])
+    return sorted(complete["master"] & complete["prices"])

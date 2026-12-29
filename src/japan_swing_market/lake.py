@@ -146,9 +146,18 @@ def write_parquet(path, arrow):
     os.replace(temp, path)
 
 
+class MissingKeys(ValueError):
+    def __init__(self, count, empty):
+        self.count = count
+        detail = "Empty response" if empty else "Incomplete response"
+        super().__init__(f"{detail} would remove {count} earlier keys")
+
+
 class Lake:
-    def __init__(self, root):
+    def __init__(self, root, *, storage=None):
         self.root = Path(root)
+        self.storage = storage
+        self.touched = set()
         self.root.mkdir(parents=True, exist_ok=True)
         self.state_path = self.root / "state.json"
         self.state = (
@@ -158,6 +167,8 @@ class Lake:
         )
         marker = self.root / ".remote.json"
         remote = json.loads(marker.read_text()) if marker.exists() else {}
+        self.journal = remote.get("journal")
+        self.partial_clean = bool(remote.get("partial_clean"))
         self.remote_raw = remote.get("files", {}) if remote.get("preserve_raw") else {}
 
     def save(self):
@@ -176,7 +187,7 @@ class Lake:
                 # Compression versions can differ; verify the saved bytes and payload.
                 from .storage import Storage
 
-                stored = Storage(self.root).restore_file(relative).read_bytes()
+                stored = (self.storage or Storage(self.root)).restore_file(relative).read_bytes()
                 if gzip.decompress(stored) != payload:
                     raise ValueError("Stored Raw payload mismatch")
             return relative
@@ -195,20 +206,32 @@ class Lake:
     def files(self, name):
         return sorted((self.root / "clean" / name).glob("*.parquet"))
 
-    def replace(self, name, rows, dates=None, codes=None):
+    def replace(self, name, rows, dates=None, codes=None, *, from_provider=False):
         """Replace complete query scopes, rather than append or silently mask conflicting duplicates."""
         spec = DATASETS[name]
         dates = (
             {date.fromisoformat(iso(d)) for d in dates} if dates is not None else {r[spec.date] for r in rows}
         )
         months = {d.strftime("%Y-%m") for d in dates}
-        for month in months:
+        if self.storage:
+            self.storage.ensure(f"clean/{name}/{m}.parquet" for m in months)
+        missing_keys = 0
+        pending = []
+        for month in sorted(months):
             path = self.root / "clean" / name / f"{month}.parquet"
             old = pq.read_table(path).to_pylist() if path.exists() else []
             retained = [
                 r for r in old if not (r[spec.date] in dates and (codes is None or r.get("Code") in codes))
             ]
             new = [r for r in rows if r[spec.date].strftime("%Y-%m") == month]
+            if from_provider:
+                # Only an overlapping replacement scope can lose an existing key.
+                # Finish checking every affected month before writing any month.
+                offered = {tuple(r[k] for k in spec.keys) for r in new}
+                missing = sum(tuple(r[k] for k in spec.keys) not in offered for r in old
+                              if r[spec.date] in dates and (codes is None or r.get("Code") in codes))
+                if missing:
+                    raise MissingKeys(missing, not rows)
             if name == "prices":
                 new = preserve_listed_caps(new, old, dates, codes, month)
             combined = retained + new
@@ -219,11 +242,18 @@ class Lake:
                     raise ValueError(f"Conflicting duplicate in {name}: {key}")
                 dedup[key] = r
             ordered = sorted(dedup.values(), key=lambda r: tuple(str(r[k]) for k in spec.keys))
+            missing_keys += sum(tuple(r[k] for k in spec.keys) not in dedup for r in old)
             # Empty parquet still carries keys; known optional columns unified in DuckDB.
-            write_parquet(path, table(name, ordered))
+            pending.append((path, table(name, ordered)))
+        for path, content in pending:
+            write_parquet(path, content)
+            self.touched.add(path.relative_to(self.root).as_posix())
+        return missing_keys
 
     def log(self, event):
         path = self.root / "logs" / f"{datetime.now(UTC).strftime('%Y-%m-%d')}.jsonl"
+        if self.storage:
+            self.storage.ensure([path.relative_to(self.root).as_posix()])
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"at": now(), **event}, ensure_ascii=False, default=str) + "\n")

@@ -364,12 +364,16 @@ def test_next_daily_run_reuses_published_row_checks(remote):
     feed.versions["prices"] = "v2"
     cold = DailyUpdate(worker, feed, "2026-11-14").run()
     assert cold["quality_profile"]["files_reused"] == 0
+    assert cold["reference_rebuild"] == "audit" and cold["reference_months_checked"] > 0
+    assert not cold["reference_reused"] and cold["measurement_saved"]
     assert CACHE_PATH in json.loads(worker.marker.read_text())["files"]
 
     next_worker = Storage(worker.root.parent / "next-worker", client=worker.s3, bucket=worker.bucket)
     feed.rows["prices"][0] = price(close=102)
     feed.versions["prices"] = "v3"
     warm = DailyUpdate(next_worker, feed, "2026-11-14").run()
+    assert warm["reference_rebuild"] == "incremental" and warm["reference_months_checked"] == 1
+    assert not warm["reference_reused"] and warm["measurement_saved"]
     assert warm["quality_profile"]["files_reused"] > 0
     assert warm["quality_profile"]["files_scanned"] > 0
     saved = json.loads((next_worker.root / "reports/latest.json").read_text())

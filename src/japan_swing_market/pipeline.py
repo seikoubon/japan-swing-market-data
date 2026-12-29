@@ -11,6 +11,7 @@ from .client import APIError
 from .lake import canonical, code, digest, iso, normalize, now
 from .market_cap import valid_million
 from .quality import assert_valid, quarantine_financial_periods
+from .vintage import Receipt
 
 
 def days(start, end):
@@ -40,6 +41,21 @@ def bulk_dates(key):
 class Pipeline:
     def __init__(self, client, lake):
         self.client, self.lake = client, lake
+        self.meter = None
+
+    def _transform(self, operation, *args, **kwargs):
+        if self.meter is None:
+            return operation(*args, **kwargs)
+        with self.meter.timed("transform_s"):
+            return operation(*args, **kwargs)
+
+    def _replace(self, receipt, name, rows, **scope):
+        from .lake import MissingKeys
+        try:
+            return self._transform(self.lake.replace, name, rows, **scope, from_provider=True)
+        except MissingKeys as exc:
+            receipt.complete(rows, scope.get("dates") or receipt.info["scope"], exc.count, status="failed")
+            raise
 
     def fetch(self, name, params, *, refresh=False, dates=None, codes=None, require_valuation=False):
         try:
@@ -64,14 +80,17 @@ class Pipeline:
         if previous and not refresh:
             return previous["count"]
         observed, raw_paths, records = now(), [], []
+        receipt = Receipt(self.lake, name, "api", observed, scope=dates, codes=codes)
         # Commit/checkpoint only after the final page and quality validation.
         for page in self.client.pages(spec.endpoint, params):
+            received = getattr(self.client, "received_at", None) or now()
             raw_paths.append(self.lake.raw(name, canonical(page), page["data"], observed))
+            receipt.page(raw_paths[-1], received, getattr(self.client, "body_sha256", None))
             records.extend(page["data"])
         if require_valuation and not any(valid_million(row.get("MktCap")) for row in records):
             raise APIError("Daily valuation has no valid market capitalization")
         try:
-            normalized = normalize(name, records, observed)
+            normalized = self._transform(normalize, name, records, observed)
         except (TypeError, ValueError) as exc:
             if not require_valuation:
                 raise
@@ -96,7 +115,24 @@ class Pipeline:
                 raise
             raise APIError("Daily valuation failed data quality validation") from exc
         self.lake.state["derived_stale"] = True
-        self.lake.replace(name, normalized, dates=dates, codes=codes)
+        self.lake.state.pop("research_view_version", None)
+        to_apply, selected = normalized, dates
+        if name == "calendar":
+            self._business = sorted(r["Date"] for r in normalized if r["HolDiv"] == "1")
+            verified = getattr(self.lake, "_quality_index", None)
+            if verified:
+                # This already requested response also detects historical corrections.
+                # The verified calendar covers every prior day, not just recent sessions.
+                columns = {"Date", "HolDiv", "_row_hash", "_observed_at"}
+                prior = {day: flag for part in verified["parts"].values()
+                         if set(part.get("calendar_fields", ())) == columns
+                         for day, flag in part["calendar"].items()}
+                to_apply = [r for r in normalized if set(r) != columns
+                            or prior.get(str(r["Date"])) != r["HolDiv"]]
+                selected = {r["Date"] for r in to_apply}
+        missing = self._replace(receipt, name, to_apply, dates=selected, codes=codes)
+        scope = dates if dates is not None else {r[spec.date] for r in normalized}
+        receipt.complete(normalized, scope, missing)
         entry = {
             "dataset": name,
             "params": params,
@@ -113,7 +149,10 @@ class Pipeline:
         return len(records)
 
     def calendar(self, start, end, refresh=False):
+        self._business = None
         self.fetch("calendar", {"from": iso(start), "to": iso(end)}, refresh=refresh)
+        if self._business is not None:
+            return self._business
         import pyarrow.parquet as pq
 
         selected = []
@@ -199,7 +238,7 @@ class Pipeline:
         return pending
 
     def bulk(self, names, start, end, max_files=10, deadline=None, *, catalog=None,
-             restore_raw=None, payloads=None, starts=None, defer_valuation=False):
+             restore_raw=None, payloads=None, starts=None, defer_valuation=False, prefetch_times=None):
         """Resume unchanged files using Key + LastModified + Size; refresh changed archives."""
         starts = starts or {}
         count = 0
@@ -247,6 +286,9 @@ class Pipeline:
                     restore_raw(raw_previous["raw"])
                 raw_cached = bool(raw_known and (self.lake.root / raw_previous["raw"]).exists())
                 observed = raw_previous["observed_at"] if raw_cached else now()
+                started, received = (prefetch_times or {}).get((name,key), (now(),None))
+                receipt = Receipt(self.lake, name, "cache" if raw_cached else "bulk",
+                                  now() if raw_cached else started, file=fingerprint, scope=requested_scope)
                 self.lake.log({"event": "bulk_started", "dataset": name, "key": key, "cached": cached})
                 try:
                     payload = (
@@ -255,6 +297,10 @@ class Pipeline:
                         else payloads[(name, key)] if payloads and (name, key) in payloads
                         else self.client.download(key)
                     )
+                    if raw_cached or (payloads and (name,key) in payloads and not received):
+                        received = None
+                    else:
+                        received = received or now()
                 except APIError:
                     if name != "valuation" or not defer_valuation:
                         raise
@@ -263,6 +309,7 @@ class Pipeline:
                     break
                 # Preserve bytes before validation; malformed CSV remains available for inspection.
                 raw_ref = self.lake.raw(name, payload, [], observed, kind="csv-gzip")
+                receipt.page(raw_ref, received, digest(payload))
                 self.lake.state.setdefault("bulk_raw", {})[state_key] = {
                     "file": fingerprint,
                     "raw": raw_ref,
@@ -277,6 +324,7 @@ class Pipeline:
                         and not (requested_scope and requested_scope & touched)):
                     # Metadata-only regeneration: keep original row observation times.
                     self.lake.state["bulk"][state_key] = {**previous, "file": fingerprint}
+                    receipt.identical()
                     self.lake.save()
                     count += 1
                     continue
@@ -291,7 +339,7 @@ class Pipeline:
                     columns = reader.fieldnames or []
                     if not records or not OPTIONS_225_COLUMNS <= set(columns) or len(columns) != len(set(columns)):
                         raise ValueError("Options bulk CSV is empty or has an invalid column set")
-                normalized = normalize(name, records, observed)
+                normalized = self._transform(normalize, name, records, observed)
                 normalized = [r for r in normalized if iso(first_day) <= str(r[spec.date]) <= iso(end)]
                 scope = bulk_dates(key)
                 if scope is not None:
@@ -317,7 +365,9 @@ class Pipeline:
                 normalized = quarantine_financial_periods(name, normalized, self.lake, state_key)
                 assert_valid(name, normalized, self.lake)
                 self.lake.state["derived_stale"] = True
-                self.lake.replace(name, normalized, dates=scope)
+                self.lake.state.pop("research_view_version", None)
+                missing = self._replace(receipt, name, normalized, dates=scope)
+                receipt.complete(normalized, scope, missing, status="applied" if received else "reused")
                 if name == "valuation":
                     failures = self.lake.state.get("valuation_daily_failures", {})
                     for day in scope:

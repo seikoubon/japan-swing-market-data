@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import duckdb
@@ -11,7 +12,34 @@ def quoted_path(path):
     return "'" + str(Path(path).resolve()).replace("'", "''") + "'"
 
 
-def connect(lake):
+NAMES = ("prices", "financials", "margin")
+MATERIALIZED = frozenset(f"research/{name}.parquet" for name in NAMES)
+
+
+def recipe(lake):
+    plan = json.loads((lake.root / "research/build.json").read_bytes())
+    if (plan.get("format") != "clean-views-v1" or plan.get("tables") != [
+        name for name in NAMES if name in plan["tables"]
+    ] or "as_of" not in plan):
+        raise ValueError("Invalid Clean research view recipe")
+    if plan["as_of"] is not None:
+        quoted_path_date(plan["as_of"])
+    return plan
+
+
+def derived_stale(lake):
+    if lake.state.get("research_view_version") == 1:
+        recipe(lake)
+        return False
+    return bool(lake.state.get("derived_stale"))
+
+
+def partial(lake):
+    storage = getattr(lake, "storage", None)
+    return bool(storage.incremental and not storage.full_reason) if storage else getattr(lake, "partial_clean", False)
+
+
+def connect(lake, *, _base=False):
     con = duckdb.connect(config={"threads": 4, "memory_limit": "4GB"})
     for name in DATASETS:
         if lake.files(name):
@@ -19,7 +47,16 @@ def connect(lake):
             con.execute(f'CREATE VIEW "{name}" AS SELECT * FROM read_parquet({pattern}, union_by_name=true)')
     if lake.files("prices"):
         install_view(con, valuation=bool(lake.files("valuation")))
-    for name in ("prices", "financials", "margin"):
+    virtual = lake.state.get("research_view_version") == 1
+    if virtual and not _base and not partial(lake):
+        plan = recipe(lake)
+        queries = _queries(lake, con, plan["as_of"])
+        if list(queries) != plan["tables"]:
+            con.close()
+            raise ValueError("Research source tables missing or changed")
+        for name, sql in queries.items():
+            con.execute(f'CREATE VIEW "research_{name}" AS {sql}')
+    for name in (() if virtual or _base else NAMES):
         path = lake.root / "research" / f"{name}.parquet"
         if path.exists() and not lake.state.get("derived_stale"):
             con.execute(f'CREATE VIEW "research_{name}" AS SELECT * FROM read_parquet({quoted_path(path)})')
@@ -49,7 +86,7 @@ def connect(lake):
         con.execute(
             "CREATE MACRO universe_at(day) AS TABLE SELECT * FROM universe WHERE Date=cast(day AS DATE)"
         )
-    if (lake.root / "research/financials.parquet").exists() and not lake.state.get("derived_stale"):
+    if "research_financials" in {r[0] for r in con.execute("SHOW TABLES").fetchall()}:
         con.execute("""CREATE MACRO financial_events_at(decision_time) AS TABLE
           SELECT * FROM research_financials
           WHERE estimated_available_at_jst<=cast(decision_time AS TIMESTAMP)
@@ -57,9 +94,8 @@ def connect(lake):
     return con
 
 
-def build(lake, as_of=None):
-    con = connect(lake)
-    built = []
+def _queries(lake, con, as_of):
+    queries = {}
     if lake.files("prices"):
         # Missing optional columns are explicitly added before building derived data.
         cols = {r[0] for r in con.execute("DESCRIBE prices").fetchall()}
@@ -92,8 +128,7 @@ def build(lake, as_of=None):
             round(O*CumAdj,1) AS AdjO, round(H*CumAdj,1) AS AdjH,
             round(L*CumAdj,1) AS AdjL, round(C*CumAdj,1) AS AdjC,
             round(Vo/CumVolAdj,1) AS AdjVo, adjustment_as_of FROM factors"""
-        write_query(con, lake.root / "research" / "prices.parquet", sql)
-        built.append("prices")
+        queries["prices"] = sql
     if lake.files("financials"):
         cols = {r[0] for r in con.execute("DESCRIBE financials").fetchall()}
         time_expr = (
@@ -105,22 +140,47 @@ def build(lake, as_of=None):
         sql = f"""SELECT *, {time_expr} AS disclosed_at_jst,
           cast(DiscDate AS TIMESTAMP) + INTERVAL 1 DAY + INTERVAL 6 HOUR AS estimated_available_at_jst,
           'standard_next_morning_0600_estimate' AS availability_basis FROM financials"""
-        write_query(con, lake.root / "research" / "financials.parquet", sql)
-        built.append("financials")
+        queries["financials"] = sql
     if lake.files("margin"):
         cols = {r[0] for r in con.execute("DESCRIBE margin").fetchall()}
         if {"LongVol", "ShrtVol"} <= cols:
-            write_query(
-                con,
-                lake.root / "research" / "margin.parquet",
-                "SELECT *, LongVol/nullif(ShrtVol,0) AS margin_ratio FROM margin",
-            )
-            built.append("margin")
-    con.close()
-    atomic(
-        lake.root / "research" / "build.json", canonical({"built_at": now(), "tables": built, "as_of": as_of})
-    )
-    lake.state["derived_stale"] = False
+            queries["margin"] = "SELECT *, LongVol/nullif(ShrtVol,0) AS margin_ratio FROM margin"
+    return queries
+
+
+def build(lake, as_of=None, *, virtual=False):
+    if partial(lake):
+        if not virtual:
+            raise ValueError("Cannot materialize a partial dataset")
+        # The parent recipe was checked against the full Clean schema on migration.
+        # Bind changed datasets only. Never publish a truncated list of tables.
+        built = recipe(lake)["tables"]
+    else:
+        built = []
+    con = connect(lake, _base=True)
+    try:
+        queries = _queries(lake, con, as_of)
+        for name, sql in queries.items():
+            if virtual:
+                con.execute("DESCRIBE " + sql)
+            else:
+                write_query(con, lake.root / "research" / f"{name}.parquet", sql)
+        for name in NAMES:
+            if name in built and lake.files(name) and name not in queries:
+                raise ValueError("Research schema changed")
+        built = [n for n in NAMES if n in built or n in queries]
+    finally:
+        con.close()
+    plan = {"tables": built, "as_of": as_of}
+    if virtual:
+        plan["format"] = "clean-views-v1"
+        lake.state["research_view_version"] = 1
+    else:
+        plan["built_at"] = now()
+        lake.state.pop("research_view_version", None)
+    atomic(lake.root / "research" / "build.json", canonical(plan))
+    # Readers predating the recipe must never serve an old physical copy.
+    lake.state["derived_stale"] = virtual
     lake.save()
     return built
 

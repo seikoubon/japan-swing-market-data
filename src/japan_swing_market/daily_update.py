@@ -1,4 +1,4 @@
-"""Metadata-first market updates; keep full Clean validation and defer historical Raw.
+"""Metadata-first market updates; validate pinned partitions and defer historical Raw.
 
 All R2 writes use Storage's pinned manifest and optimistic lock. The probe and
 shadow modes never publish. No task dispatch or scheduler is created here.
@@ -19,10 +19,17 @@ import pyarrow.parquet as pq
 
 from .catalog import DATASETS, DEFAULT_DATASETS, INCREMENTAL_DATASETS, OPTIONS_225
 from .client import APIError
-from .lake import Lake, atomic, canonical, digest, iso, now, write_parquet
+from .lake import Lake, atomic, canonical, digest, iso, now
 from .pipeline import Pipeline, bulk_dates, days
-from .report import report
-from .research import build, connect, inventory, reconcile_prices
+from .meter import Meter, get
+from .vintage import repeat_evidence
+from . import partial_quality
+from .reference_delta import CACHE as PRICE_INDEX, REFERENCE, refresh_references, reconcile_prices
+from .research import MATERIALIZED, build as build_research, connect, derived_stale
+
+
+def build(lake):
+    return build_research(lake, virtual=True)
 
 
 def data_signature(files):
@@ -94,41 +101,34 @@ def calendar_probe(client, start, end):
     return {iso(r["Date"]): str(r["HolDiv"]) for r in rows}
 
 
-def refresh_references(client, lake, start, end, corrections=()):
-    """Fresh, uniform API adjustment basis; don't mix references from different runs."""
+def observed_days(lake, previous, business, failures, latest, end):
+    """Load changed months only, substituting them for the verified prior day sets."""
+    full = bool(lake.storage.full_reason)
+    result = {}
     con = connect(lake)
-    actions = con.execute("""SELECT DISTINCT Code FROM prices
-        WHERE AdjFactor<>1 AND Date BETWEEN ? AND ? ORDER BY Code""", [start, end]).fetchall()
-    codes = sorted({"86970", "72030"} | {r[0] for r in actions})
-    con.close()
-    if len(set(codes) | {code for code, _ in corrections}) > 100:
-        raise ValueError("More than 100 corporate-action codes require bounded manual review")
-    rows = []
-    windows = [(code, start, end) for code in codes]
-    for code, day in corrections:
-        action = date.fromisoformat(day)
-        windows.append((code, str(action - timedelta(days=7)), str(action + timedelta(days=7))))
-    for security, first, last in windows:
-        for page in client.pages("/equities/bars/daily", {"code": security, "from": first, "to": last}):
-            lake.raw("validation_prices", canonical(page), page["data"], now())
-            for row in page["data"]:
-                if row.get("AdjC") is not None and row.get("C") is not None:
-                    rows.append({"Code": str(row["Code"]), "Date": date.fromisoformat(iso(row["Date"])),
-                                 "C": float(row["C"]), "AdjC": float(row["AdjC"])})
-    if not rows:
-        raise ValueError("API adjustment references empty")
-    missing = set(codes) - {r["Code"] for r in rows if start <= str(r["Date"]) <= end}
-    for code, day in corrections:
-        action = date.fromisoformat(day)
-        if not all(any(r["Code"] == code and low <= r["Date"] <= high for r in rows)
-                   for low, high in ((action - timedelta(days=7), action - timedelta(days=1)),
-                                     (action, action + timedelta(days=7)))):
-            raise ValueError("Incomplete rights correction references")
-    if missing:
-        raise ValueError("Corporate-action API reference unavailable")
-    path = lake.root / "references/prices-api.parquet"
-    write_parquet(path, pa.Table.from_pylist(rows))
-    return path
+    try:
+        for name in ("master", "prices", "indices", "valuation", "short_ratio"):
+            target = set(business)
+            names = {name}
+            source = f'"{name}"'
+            condition = ""
+            if name == "valuation":
+                names.add("prices")
+                source = "market_caps"
+                condition = " AND market_cap_net_yen>0"
+                target.update(failures)
+            changed = {Path(p).stem for p in lake.touched if p.split("/")[1] in names}
+            found = {d for d in previous.get(name, ()) if d[:7] not in changed}
+            if full or changed:
+                # The cross-dataset dependencies for these months were restored first.
+                rows = con.execute(f"SELECT DISTINCT Date FROM {source} WHERE Date BETWEEN ? AND ?"
+                                   + condition, [min(target, default=latest), end]).fetchall()
+                found.update(str(r[0]) for r in rows if full or str(r[0])[:7] in changed)
+            result[name] = target - found
+    finally:
+        con.close()
+    result["valuation"].update(failures)
+    return result
 
 
 class DailyUpdate:
@@ -155,17 +155,37 @@ class DailyUpdate:
         atomic(self.root / "last-run.json", canonical({"at": now(), "mode": "incremental",
                "status": self.result["status"], "exit_code": 0 if self.result["status"] in
                {"succeeded", "unchanged", "probed", "shadow_passed"} else 1}))
-        print(json.dumps(self.result, ensure_ascii=False), flush=True)
+        print(json.dumps({k: self.result.get(k) for k in (
+            "mode", "status", "timings", "restore_mode", "full_reason", "quality_reuse",
+            "total_seconds", "measurement_saved", "paper_status")}), flush=True)
+
+    def paper(self, marker):
+        if self.mode != "publish":
+            return
+        try:
+            from .paper_market import publish
+            phase = "evening" if self.evening_financial_day else "morning"
+            self.result["paper_dataset"] = publish(self.storage, marker, self.end, phase, expected=self.result["expected_session"])
+            self.result["paper_status"] = self.result["paper_dataset"]["status"]
+        except Exception as exc:
+            self.result["paper_status"] = "failed"
+            self.result["paper_error"] = type(exc).__name__
+            print("::warning::Derived market dataset unavailable. Source market unchanged.", flush=True)
 
     def run(self):
         started = time.monotonic()
+        meter = self.storage.meter = Meter()
+        partial = {}
         try:
             self.baseline = self.storage.open_snapshot()
             required = {"state.json", "reports/latest.json"}
+
             if not required <= set(self.baseline["files"]):
                 raise ValueError("Existing verified market snapshot required")
             self.storage.restore(sorted(required))
             lake = Lake(self.root)
+            if lake.state.get("research_view_version") == 1:
+                self.storage.restore(["research/build.json"])
             if not lake.state.get("smoke_passed"):
                 raise ValueError("Existing smoke acceptance required")
             previous_report = json.loads((self.root / "reports/latest.json").read_text())
@@ -202,6 +222,7 @@ class DailyUpdate:
                 if not observed or datetime.fromisoformat(observed) < datetime.fromisoformat(earliest):
                     financial_days.append(day)
             pipe = Pipeline(self.client, lake)
+            pipe.meter = meter
             catalog = pipe.bulk_catalog(tuple(name for name in DEFAULT_DATASETS if name != "valuation"), start, end)
             try:
                 catalog.update(pipe.bulk_catalog(("valuation",), start, end))
@@ -249,7 +270,7 @@ class DailyUpdate:
                                                previous_report.get("coverage_complete")) is True)
             verified = (previous.get("data_signature") == data_signature(self.baseline["files"])
                         and previous.get("quality_sha") == digest((self.root / "reports/latest.json").read_bytes())
-                        and not lake.state.get("derived_stale") and not lake.state.get("incremental_pending"))
+                        and not derived_stale(lake) and not lake.state.get("incremental_pending"))
             audit_date = previous.get("full_integrity_at")
             audit_due = (not audit_date or
                          (self.today - datetime.fromisoformat(audit_date).astimezone(
@@ -261,12 +282,13 @@ class DailyUpdate:
                     self.baseline["files"]),
                 "quality_sha_matches": previous.get("quality_sha") == digest(
                     (self.root / "reports/latest.json").read_bytes()),
-                "derived_stale": bool(lake.state.get("derived_stale")),
+                "derived_stale": derived_stale(lake),
                 "incremental_pending": bool(lake.state.get("incremental_pending")),
             }
-            print(json.dumps({"event": "incremental_preflight", "pending_files": pending,
+            print(json.dumps({"event": "incremental_preflight", "pending_files": len(pending),
                               "audit_due": audit_due, **self.result["preflight_checks"]}), flush=True)
             prefetched, content_unchanged = {}, False
+            prefetch_times, repeats = {}, []
             # A regenerated archive can have a new timestamp but identical source bytes.
             # Check small, already-applied candidates before restoring gigabytes of Clean.
             if (pending and len(pending) <= self.maximum and fresh and quality and verified
@@ -287,7 +309,10 @@ class DailyUpdate:
                     content_unchanged = True
                     for info, prior in candidates:
                         try:
+                            started_request = now()
                             payload = self.client.download(info["Key"])
+                            received = now()
+                            prefetch_times[(info["dataset"], info["Key"])] = started_request, received
                         except APIError:
                             if info["dataset"] != "valuation":
                                 raise
@@ -296,6 +321,7 @@ class DailyUpdate:
                         prefetched[(info["dataset"], info["Key"])] = payload
                         same = (len(payload) == info["Size"] and digest(payload)
                                 == (self.root / prior["raw"]).name.split(".")[0])
+                        exact = same
                         if same:
                             same = lake.raw(info["dataset"], payload, [], prior["observed_at"],
                                             kind="csv-gzip") == prior["raw"]
@@ -308,6 +334,11 @@ class DailyUpdate:
                                 # Let normal acquisition retain and reject invalid source bytes.
                                 same = False
                         content_unchanged = content_unchanged and same
+                        if same:
+                            repeats.append(dict(dataset=info["dataset"], file={k:info[k] for k in
+                                                ("Key","LastModified","Size")}, started_at=started_request,
+                                                received_at=received, payload_sha256=digest(payload),
+                                                prior_raw=prior["raw"], kind="identical" if exact else "repacked"))
                     self.result["content_probe"] = {"files": len(prefetched),
                         "bytes": sum(map(len, prefetched.values())), "unchanged": content_unchanged}
                     self.result["timings"]["content_probe"] = time.monotonic() - stage
@@ -324,15 +355,42 @@ class DailyUpdate:
                 self.result.update({"status": "unchanged", "validation": "reused_verified_snapshot",
                                     "last_full_quality_at": previous_report["generated_at"],
                                     "valuation_degraded": previous_report.get("valuation_degraded", False)})
+                if self.mode == "publish" and repeats:
+                    repeat_evidence(self.storage, self.baseline["snapshot"], repeats)
+                self.result["restore_mode"] = "metadata"
+                self.paper(self.baseline)
                 return self.result
 
             stage = time.monotonic()
-            self.storage.restore(p for p in self.baseline["files"]
-                                 if audit_due or not p.startswith("raw/"))
+            base = self.baseline["files"]
+            self.storage.ensure(p for p in ("reports/incremental-update.json", "last-run.json")
+                                if (self.root / p).is_file())
+            self.storage.ensure([partial_quality.CACHE, PRICE_INDEX, "research/build.json"])
+            cached = partial_quality.valid(lake, base)
+            reason = None
+            if audit_due:
+                reason = "weekly_integrity"
+            elif self.mode == "shadow":
+                reason = "shadow_comparison"
+            elif not cached or not lake.state.get("research_view_version") or self.first_migration:
+                reason = "bootstrap_or_rules_changed"
+            elif not quality or not all(self.result["preflight_checks"][k] for k in (
+                    "data_signature_matches", "quality_sha_matches")) or derived_stale(lake):
+                raise ValueError("Unverified baseline, explicit repair required")
+            self.storage.begin_update(reason)
+            self.result.update(restore_mode="full" if reason else "partial", full_reason=reason)
+            if reason:
+                self.storage.ensure(p for p in base if audit_due or (
+                    not p.startswith("raw/") and p not in MATERIALIZED))
+            else:
+                self.storage.ensure(p for p in base if p.startswith("quarantine/"))
+            self.storage.replace_files([
+                                       "reports/latest.md", partial_quality.CACHE_PATH,
+                                       *(f"reports/catalog-{n}.json" for n in source_catalog)])
             self.materialized = True
             self.result["timings"]["restore"] = time.monotonic() - stage
             stage = time.monotonic()
-            before = inventory(lake)
+            before = previous_report["inventory"]
             self.result["timings"]["before_inventory"] = time.monotonic() - stage
             baseline_clean = self.root.parent / (self.root.name + "-shadow-baseline")
             compare_before_publication = (self.mode == "shadow" or self.first_migration
@@ -347,9 +405,10 @@ class DailyUpdate:
                     except OSError:
                         shutil.copyfile(path, target)
             atomic(self.root / ".daily-baseline.json", canonical(self.baseline))
-            # The preflight lake was read-only; construct it again after full working restore.
-            lake = Lake(self.root)
+            lake.storage = self.storage
+            prior_days = {} if reason else partial_quality.days(lake)
             pipe = Pipeline(self.client, lake)
+            pipe.meter = meter
             lake.state["planned_scope"] = {"mode": "incremental", "start": start, "end": end,
                                             "datasets": list(INCREMENTAL_DATASETS),
                                             OPTIONS_225: {"start": options_start, "end": end,
@@ -360,7 +419,8 @@ class DailyUpdate:
                 atomic(self.root / f"reports/catalog-{name}.json", canonical(files))
             outcome = pipe.bulk(INCREMENTAL_DATASETS, start, end, max_files=self.maximum,
                                 catalog=catalog, restore_raw=self.storage.restore_file,
-                                payloads=prefetched, starts=starts, defer_valuation=True)
+                                payloads=prefetched, starts=starts, defer_valuation=True,
+                                prefetch_times=prefetch_times)
             self.result.update(outcome)
             # Monthly bulk data can start before the rolling API entitlement date.
             # Use the official full calendar CSV for just that older edge.
@@ -375,56 +435,51 @@ class DailyUpdate:
             if outcome["more_pending"]:
                 raise ValueError("Bulk update incomplete; pending work retained for the next run")
             # CSV arrival isn't proof of daily completeness. Patch only missing sessions.
-            con = connect(lake)
             price_days = []
             applied_scopes = outcome["applied_scopes"]
-            try:
-                for day in financial_days:
-                    pipe.fetch("financials", {"date": day}, refresh=True, dates={date.fromisoformat(day)})
-                    closed_financials[day] = now()
-                    applied_scopes["financials"] = sorted(set(applied_scopes.get("financials", [])) | {day})
-                for name in ("master", "prices", "indices", "valuation", "short_ratio"):
+            for day in financial_days:
+                pipe.fetch("financials", {"date": day}, refresh=True, dates={date.fromisoformat(day)})
+                closed_financials[day] = now()
+                applied_scopes["financials"] = sorted(set(applied_scopes.get("financials", [])) | {day})
+            self.storage.ensure(partial_quality.dependencies(base, lake.touched))
+            retry_days = recent_failures & lake.state.get("valuation_daily_failures", {}).keys()
+            for name, needed in observed_days(lake, prior_days, business, retry_days, latest, end).items():
+                for day in sorted(needed):
                     if name == "valuation":
-                        failures = lake.state.get("valuation_daily_failures", {})
-                        needed = set(business) | (recent_failures & failures.keys())
-                        found = {str(r[0]) for r in con.execute(
-                            "SELECT DISTINCT Date FROM market_caps WHERE Date BETWEEN ? AND ? "
-                            "AND market_cap_net_yen>0", [min(needed, default=latest), end]).fetchall()}
-                        needed = (needed - found) | (recent_failures & failures.keys())
+                        if not pipe.fetch_daily_valuation(day):
+                            continue
                     else:
-                        found = {str(r[0]) for r in con.execute(
-                            f'SELECT DISTINCT Date FROM "{name}" WHERE Date BETWEEN ? AND ?',
-                            [latest, end]).fetchall()}
-                        needed = set(business) - found
-                    for day in sorted(needed):
-                        if name == "valuation":
-                            if not pipe.fetch_daily_valuation(day):
-                                continue
-                        else:
-                            pipe.fetch(name, {"date": day}, refresh=True, dates={date.fromisoformat(day)})
-                        applied_scopes[name] = sorted(set(applied_scopes.get(name, [])) | {day})
-                        if name == "prices":
-                            price_days.append(date.fromisoformat(day))
-            finally:
-                con.close()
+                        pipe.fetch(name, {"date": day}, refresh=True, dates={date.fromisoformat(day)})
+                    applied_scopes[name] = sorted(set(applied_scopes.get(name, [])) | {day})
+                    if name == "prices":
+                        price_days.append(date.fromisoformat(day))
+            self.storage.ensure(partial_quality.dependencies(base, lake.touched))
             self.result["timings"]["acquire"] = time.monotonic() - stage
             price_work = [p for p in pending if p["dataset"] == "prices"]
-            if price_work or price_days or not (self.root / "references/prices-api.parquet").exists():
+            partial = dict(files=base, restore=self.storage.ensure, audit=bool(reason),
+                           dirty={Path(p).stem for p in lake.touched if p.startswith("clean/prices/")})
+            if price_work or price_days or REFERENCE not in base:
+                self.storage.replace_files([REFERENCE])
                 scopes, corrections = price_reference_work(lake, price_work)
                 dates = price_days + [d for scope in scopes if scope for d in scope if start <= str(d) <= end]
                 reference_start = str(min(dates) - timedelta(days=7)) if dates else str(
                     date.fromisoformat(latest) - timedelta(days=35))
-                refresh_references(self.client, lake, max(start, reference_start), end, corrections)
+                refresh_references(self.client, lake, max(start, reference_start), end, corrections, partial=partial)
             stage = time.monotonic()
-            build(lake)
+            with meter.timed("transform_s"):
+                build(lake)
             self.result["timings"]["build"] = time.monotonic() - stage
             adjustment_started = time.monotonic()
-            reconciliation = reconcile_prices(lake, self.root / "references/prices-api.parquet")
+            with meter.timed("quality_s"):
+                reconciliation = reconcile_prices(lake, self.root / REFERENCE, partial=partial)
+            self._record_references(partial)
             if reconciliation.get("checked", 0) == 0 or reconciliation.get("mismatches"):
                 raise ValueError("Adjustment reconciliation must have checked references")
             self.result["timings"]["reconcile_prices"] = time.monotonic() - adjustment_started
             profile = self.result["quality_profile"] = {}
-            quality_result = report(lake, use_row_cache=True, timings=profile)
+            with meter.timed("quality_s"):
+                quality_result = partial_quality.check(lake, base, full=bool(reason), timings=profile)
+            self.result.update(quality_reuse=profile["files_reused"], recomputed=sorted(lake.touched))
             if quality_result["errors"] or not quality_result.get("core_coverage_complete") or (
                 quality_result.get("freshness", {}).get("delayed")
             ):
@@ -439,10 +494,7 @@ class DailyUpdate:
             if compare_before_publication:
                 self.result["semantic_comparison"] = compare_clean(
                     baseline_clean, self.root / "clean", applied_scopes)
-            files = {p.relative_to(self.root).as_posix(): digest(p.read_bytes())
-                     for base in ("clean", "research", "quarantine", "references")
-                     for p in (self.root / base).rglob("*") if p.is_file()
-                     and not p.name.startswith(".") and not p.name.endswith((".tmp", ".lock"))}
+            files = self.storage.files()
             lake.state["incremental_update"] = {
                 "version": 1, "completed_at": now(), "end": end,
                 "data_signature": data_signature(files),
@@ -456,12 +508,14 @@ class DailyUpdate:
                 self.result["status"] = "shadow_passed"
             else:
                 stage = time.monotonic()
+                self.storage.replace_files(["reports/incremental-update.json", "last-run.json"])
                 self.result["status"] = "succeeded"
                 self.record()
                 self.publishing = True
                 self.storage.push()
                 self.result["push"] = dict(self.storage.metrics)
                 self.verify_publication()
+                self.paper(json.loads(self.storage.marker.read_bytes()))
                 self.result["timings"]["publish"] = time.monotonic() - stage
             return self.result
         except Exception as exc:
@@ -473,32 +527,45 @@ class DailyUpdate:
             if (self.materialized and self.mode == "publish" and not self.publishing
                     and not self.first_migration):
                 try:
-                    checkpoint_lake = Lake(self.root)
-                    build(checkpoint_lake)
-                    checkpoint_report = report(checkpoint_lake)
-                    if checkpoint_report["errors"]:
-                        raise ValueError("Checkpoint has clean quality errors")
-                    checkpoint_lake.state["incremental_pending"] = True
-                    checkpoint_lake.save()
-                    self.record()
-                    self.storage.push()
+                    self.storage.checkpoint()
                     self.result["failed_checkpoint"] = "persisted"
                 except Exception as checkpoint_error:
                     self.result["failed_checkpoint"] = type(checkpoint_error).__name__
             raise
         finally:
+            self._record_references(partial)
             self.result["total_seconds"] = time.monotonic() - started
             self.result["download"] = getattr(self.storage, "download_metrics", None) or (
                 self.storage.metrics if self.storage.metrics.get("operation") == "pull" else
                 self.result.get("download", {}))
             self.result["manifest_bytes"] = getattr(self.storage, "manifest_bytes", 0)
+            self.storage.meter = None
+            if self.mode == "publish" and self.baseline:
+                try:
+                    meter.save(self)
+                except Exception:
+                    # Telemetry failure cannot roll back an accepted publication.
+                    self.result["measurement_saved"] = False
+                else:
+                    self.result["measurement_saved"] = True
             self.record()
 
+    def _record_references(self, partial):
+        # Never copy the event index, keys, callables or scope into telemetry.
+        if "reference_rebuild" in partial or "reference_months_checked" in partial:
+            self.result["reference_rebuild"] = partial.get("reference_rebuild", "incremental")
+            for key in ("reference_months_checked", "reference_months_reused"):
+                if key in partial:
+                    self.result[key] = partial[key]
+        if "reference_months_checked" in partial:
+            self.result["reference_reused"] = partial.get("reference_reused", False)
+
     def verify_publication(self):
-        response = self.storage.s3.get_object(Bucket=self.storage.bucket, Key=self.storage.key("latest.json"))
-        remote = json.loads(response["Body"].read())
+        response, published = get(self.storage, "latest.json")
+        remote = json.loads(published)
         marker = json.loads(self.storage.marker.read_text())
-        if remote["files"] != marker["files"] or response["ETag"] != marker["etag"]:
+        if (remote["files"] != marker["files"] or response["ETag"] != marker["etag"]
+                or remote.get("history") != marker.get("history")):
             raise ValueError("Published snapshot changed")
         if any(remote["files"].get(p) != sha for p, sha in self.baseline["files"].items()
                if p.startswith("raw/")):
@@ -509,10 +576,11 @@ class DailyUpdate:
         if not options:
             raise ValueError("Options Clean files missing from published manifest")
         checked, transferred = {}, 0
-        for path in dict.fromkeys((prices, options[0], options[-1])):
-            body = self.storage.s3.get_object(
-                Bucket=self.storage.bucket, Key=self.storage.key("blobs/" + remote["files"][path])
-            )["Body"].read()
+        selected = dict.fromkeys((prices, options[0], options[-1]))
+        for path in selected:
+            if not self.storage.full_reason and path not in self.storage.changed:
+                continue
+            body = get(self.storage, "blobs/" + remote["files"][path])[1]
             if digest(body) != remote["files"][path]:
                 raise ValueError(f"Published checksum mismatch: {path}")
             rows = pq.read_table(pa.BufferReader(body)).num_rows
