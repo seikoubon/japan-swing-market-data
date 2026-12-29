@@ -119,7 +119,7 @@ def _verify_source(storage, snapshot):
     return sha
 
 
-def publish(storage, snapshot, target, phase, *, schema_sha=None, expected=None):
+def publish(storage, snapshot, target, phase, *, schema_sha=None, expected=None, columns=True):
     """Call only after market validation, including on unchanged eligible runs."""
     schema_sha = schema_sha or os.environ.get("PAPER_MARKET_SCHEMA_SHA256")
     if not schema_sha:
@@ -160,14 +160,19 @@ def publish(storage, snapshot, target, phase, *, schema_sha=None, expected=None)
                 rows=sum(v["rows"] for v in details.values()), copied_data_bytes=0)
     manifest = dict(**stamp, files=chosen, strategies=spec["strategies"], details=details, generator=generator,
                     quality=files[REPORT], checks=files[CACHE], history=snapshot.get("history"))
+    doc = None
     if prior and all(prior.get(k) == v for k, v in stamp.items()):
         saved = get(storage, prior["key"])[1]
         if digest(saved) != prior["sha256"]:
             raise ValueError("Corrupt dataset manifest")
         doc = json.loads(saved)
         doc.pop("created_at")
-        if doc == manifest:
-            return dict(status="unchanged", **info, bytes_written=0)
+    if columns:
+        from .column_publish import attach
+
+        attach(storage, manifest, prior, doc, info)
+    if doc == manifest:
+        return dict(status="unchanged", **info, bytes_written=info["copied_data_bytes"])
     encoded = canonical(dict(**manifest, created_at=now()))
     path = f"{ROOT}/manifests/{digest(encoded)}.json"
     _confirm(storage, path, encoded, {"IfNoneMatch": "*"})
@@ -175,4 +180,4 @@ def publish(storage, snapshot, target, phase, *, schema_sha=None, expected=None)
     _verify_source(storage, snapshot)
     _confirm(storage, key, pointer, {"IfMatch": etag} if etag else {"IfNoneMatch": "*"})
     _verify_source(storage, snapshot)
-    return dict(status="published", **info, bytes_written=len(encoded) + len(pointer))
+    return dict(status="published", **info, bytes_written=len(encoded) + len(pointer) + info["copied_data_bytes"])
