@@ -1,0 +1,22 @@
+[project]
+name = "paper-runtime"
+version = "1.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "boto3==1.44.13", "duckdb==2.0.0", "numpy==2.5.4", "pandas==3.1.1",
+    "filelock==3.32.7", "tzdata==2026.6", "openpyxl==3.1.5",
+]
+
+[dependency-groups]
+legacy = ["pyarrow==26.0.1", "pypdf==7.1.1", "psutil==7.2.2", "httpx==0.28.1"]
+replay = ["time-machine==2.19.0"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+constraint-dependencies = [
+    "anyio==4.16.0", "botocore==1.44.23", "certifi==2026.11.20", "et-xmlfile==2.0.0",
+    "h11==0.16.0", "httpcore==1.0.9", "idna==3.22", "jmespath==1.1.0",
+    "python-dateutil==2.9.0.post0", "s3transfer==0.19.5", "six==1.17.0",
+    "typing-extensions==4.16.0", "urllib3==2.8.1",
+]

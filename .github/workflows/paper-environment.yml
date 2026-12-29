@@ -1,0 +1,28 @@
+name: Public Python dependency benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: python-runtime-benchmark
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/paper-deps
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Bootstrap pinned uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.8'
+          enable-cache: false
+      - name: Compare clean environments and public wheel caches
+        run: python -B -I -X utf8 .github/paper-deps/bench.py
