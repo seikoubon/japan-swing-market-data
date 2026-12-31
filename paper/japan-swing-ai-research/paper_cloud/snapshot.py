@@ -23,6 +23,7 @@ BOOKS = (
     "output/paper-s2-d",
     "output/paper-topix-friday",
     "output/paper-practical",
+    "output/paper-industry-comparison",
     "output/paper-pbr-action",
     "output/paper-buyback-end",
     "output/paper-rotation",

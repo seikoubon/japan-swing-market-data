@@ -22,6 +22,9 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def fetch(path):
+    import os
+    if path==INDEX and os.getenv("PAPER_JPX_INDEX"):
+        return Path(os.environ["PAPER_JPX_INDEX"]).read_text(encoding="utf8")
     if not re.fullmatch(r"/news/(?:static-archives-\d+|\d{4}/\d{8}-\d+)\.html", path):
         raise ValueError("JPX notice path")
     with build_opener(NoRedirect).open(Request(JPX + path), timeout=9) as response:

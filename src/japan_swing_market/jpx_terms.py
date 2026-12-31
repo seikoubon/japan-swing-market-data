@@ -83,7 +83,9 @@ def rights(raw, day):
 
 def ratios(raw):
     out = {}
-    for row in csv.reader(io.StringIO(raw.decode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "cp932"))):
+    for row in csv.reader(
+        io.StringIO(raw.decode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "cp932"))
+    ):
         require(len(row) == 6 and row[2].isdigit() and re.fullmatch(r"1:\d+(\.\d+)?", row[3]))
         require(code(row[1]) not in out and float(row[3][2:]) == float(row[4]) > 1)
         out[code(row[1])] = dict(lot=int(row[2]), ratio=row[4])
@@ -174,7 +176,7 @@ def notices(html, day, read):
                     require(up > ref > low > 0)
                     record.update(reference=ref, upper=up, lower=low)
             items.append(record)
-    require(dates and max(dates) == day and min(dates) < day)
+    require(dates and max(dates) == day)
     return items
 
 
@@ -296,6 +298,37 @@ def acquire(storage, run, client):
     require(digest(get(storage, "latest.json")[1]) == snapshot)
     create_checked(storage, key, canonical(dict(result, sha256=digest(canonical(result)))))
     return complete
+
+
+def morning_revision(storage, run):
+    """Record a Friday comparison from files already materialized at 04:00. No JPX or vendor call."""
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+
+    day = run["end"]
+    if date.fromisoformat(day).weekday() != 4 or run["expected_session"] != day:
+        return
+    marker = json.loads(storage.marker.read_bytes())
+    k = "clean/financials/" + day[:7] + ".parquet"
+    path = Path(storage.root) / k
+    if not path.is_file():
+        return
+    raw = path.read_bytes()
+    require(digest(raw) == marker["files"][k])
+    table = pq.read_table(
+        io.BytesIO(raw),
+        columns=["DiscNo", "DiscTime", "_row_hash"],
+        filters=[("DiscDate", "=", date.fromisoformat(day))],
+    )
+    rows = {
+        str(r["DiscNo"]): dict(published=day + "T" + r["DiscTime"] + "+09:00", hash=r["_row_hash"])
+        for r in table.to_pylist()
+    }
+    require(len(rows) == table.num_rows)
+    key = f"{ROOT}/{day}/first-morning.json"
+    value = dict(day=day, snapshot=marker["snapshot"], source=digest(raw), rows=rows, observed=now())
+    create_checked(storage, key, canonical(dict(value, sha256=digest(canonical(value)))))
 
 
 def scheduled(storage, run):

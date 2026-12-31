@@ -125,6 +125,8 @@ def store_head(state, record, etag, incoming_etag):
 
 def skip_late_close(day, current, incoming, market):
     from paper_coverage import COVERAGE_VERSION
+    if (current.get("schedule") or {}).get("industry")=="pending":
+        return False
     proof = current.get("evening_verified", {})
     receipt = current.get("journal_receipt", {})
     if (proof.get("coverage") != COVERAGE_VERSION or receipt.get("verified") is not True
@@ -243,6 +245,10 @@ def run(mode, evening, work):
         return
     status = 0
     if not retry:
+        if mode=="live":
+            from sector_live import MODE,stage_conditions
+            if MODE!="disabled" and evening in paper_schedule.paper.paper_inputs.local_calendar():
+                stage_conditions(work,market,evening)
         sys.argv = ["paper_schedule.py", "overnight"]
         with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
             status = paper_schedule.main(journal=lambda: {"step": "journal-export", "status": "prepared", "failed": False})
@@ -254,6 +260,10 @@ def run(mode, evening, work):
             return
         schedule = json.loads(log.read_bytes())
         schedule["paper_input"] = market_stamp(work)
+        if mode=="live":
+            from sector_live import isolated
+            schedule["industry"]=isolated(ROOT,evening,paper_schedule.paper.paper_inputs.local_calendar(),
+                                         work,market,data,"overnight",state)
         if (evening in paper_schedule.paper.paper_inputs.local_calendar()
                 and current.get("session", {}).get("date") != evening):
             schedule["morning_receipt_missing"] = True

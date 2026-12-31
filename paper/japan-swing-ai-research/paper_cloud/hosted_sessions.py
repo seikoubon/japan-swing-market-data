@@ -154,6 +154,10 @@ def run_session(group, mode, day, work, state, market, data, current, etag, sour
                 refresh_needed = True
                 print(f"{job}: market refresh failed", flush=True)
                 continue
+        if job=="late-close" and not testing:
+            from sector_live import MODE,stage_conditions
+            if MODE!="disabled":
+                stage_conditions(work,market,day)
         proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), job],
                               cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         path = paper_schedule.LOGS / day / (job + ".json")
@@ -175,6 +179,9 @@ def run_session(group, mode, day, work, state, market, data, current, etag, sour
         print(f"{job}: {result.get('outcome', result.get('status'))}", flush=True)
         if testing:
             continue
+        if job in ("late-close","prepare"):
+            from sector_live import isolated
+            result["industry"]=isolated(ROOT,day,calendar,work,market,data,group,state)
         archive = work / (job + ".zip")
         sha = capture(ROOT, archive)["sha256"]
         changed = saved_files(last_snapshot) != saved_files(archive)

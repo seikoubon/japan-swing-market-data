@@ -8,6 +8,9 @@ EARNINGS_ACCOUNTS = ("決算前買い", "通常モメンタム")
 PREPARED = {"ready", "calculated", "reused"}
 
 
+START="2027-01-04"
+
+
 def read(path):
     return json.loads(path.read_bytes()) if path.is_file() else None
 
@@ -125,16 +128,25 @@ def pair_groups(root, target, decision, run, days):
     if source.get("decision_date") != decision:
         return []
     result = []
+    seal=read(book/"paper"/target/"morning.json") if decision>=START else None
+    if seal and (seal["decision"]!=decision or seal["status"]!="sealed" or not evening_stamp(target,seal["recorded_jst"])):
+        seal=None
     for account, members in ACCOUNTS.items():
         state = close["checkpoint"].get(account)
         if not state:
             continue
-        planned = order_plan(target, members, source["ranks"], state, days)
+        planned=seal["accounts"][account] if seal else order_plan(target,members,source["ranks"],state,days)
         holdings = {p["code"]: p for p in state["positions"]}
         rows = [item(r, "buy", "寄り") for r in planned["orders"]]
         rows += [item({**r, "shares": holdings[r["code"]]["shares"] / holdings[r["code"]]["factor"]},
                       "sell", "予定決済・寄り") for r in planned["exits"]]
-        entry = group(account, rows, stamp, "前日の確定残高と保存済み順位から計算")
+        entry = group(account, rows, seal["recorded_jst"] if seal else stamp, "確定" if seal else "前日の確定残高と保存済み順位から計算")
+        if seal:
+            for row,r in zip(rows,planned["orders"]):
+                row.update(reference=r["reference_yen"],lock=r["reserved_yen"],upper=r["limit_yen"],
+                           due=r["due"],status="確定",rank=r["rank"])
+            rows.extend(dict(code=r["code"],strategy=r["strategy"],side="buy",shares=None,
+                             timing="保留",status="保留",lock=0,action=r["hold"]) for r in planned.get("withheld",[]))
         if account in ("A09", "SW-020"):
             # Independent reference portfolio. Never merge these into actual order rows.
             empty = initial([account])[account]
@@ -148,6 +160,82 @@ def pair_groups(root, target, decision, run, days):
             ]
         result.append(entry)
     return result
+
+
+def add_sealed(root,clean,plans,records):
+    # Keep the official ETF identifier on the ledger. Normalize only the display join.
+    for r in records:
+        if r["account"]=="TOPIX金曜・6ATR":
+            for p in r.get("closing_positions",[])+r["trades"]:
+                if p["code"]=="1306":
+                    p["code"]="13060"
+    from paper_topix_friday import KEY
+    sessions=calendar(clean)
+    for p in plans:
+        day=p["date"]
+        if p["as_of"]<START:
+            continue
+        fixed=read(root/"output/paper-topix-friday"/day/"morning.json")
+        if fixed and fixed["previous"]==p["as_of"] and evening_stamp(day,fixed["as_of_jst"]):
+            o=fixed["order"]
+            rows=[dict(item(dict(o,code="13060"),o["side"],"寄り"),reference=o.get("reference"),
+                       lock=o.get("reserved_cash",0),reason=o["reason"],status="確定")] if o else []
+            p["accounts"].append(group(KEY,rows,fixed["as_of_jst"],"確定" if rows else "売買予定なし"))
+        seen={r["account"] for r in p["accounts"]}
+        for k in ("IDR26","低PBR増配B（0.5倍未満）","決算前買い","通常モメンタム"):
+            if k not in seen:
+                note="翌朝判定待ち・8時30分までの開示と共通余力" if k in EARNINGS_ACCOUNTS else "暫定・休場中の開示を対象日前夜に確認"
+                sales=[]
+                if k=="IDR26":
+                    path=root/"output/paper-idr26"
+                    close=read(path/p["as_of"]/"closing.json") or {}
+                    hold=(read(path/"account.json") or {}).get("hold_sessions",10)
+                    sales=planned_swing_exits(close.get("checkpoint",{}),day,sessions,hold)
+                elif k.startswith("低PBR"):
+                    close=read(root/"output/paper-pbr-action"/p["as_of"]/"closing.json") or {}
+                    sales=[item(dict(pos,shares=pos["qty"]),"sell","250営業日・引け")
+                           for pos in close.get("positions",[]) if pos["entry_day"] in sessions and day in sessions
+                           and sessions.index(day)-sessions.index(pos["entry_day"])>=250]
+                for sale in sales:
+                    sale.update(status="暫定",due=day,lock=0,reason="保有期限")
+                p["accounts"].append(dict(group(k,sales,None,note),status=note))
+        for k,note in (("H206+R076","手動運用"),("台湾月次売上の加速","初回前・月次入力待ち" if day<"2027-01-10" else "月次判定の対象外または入力待ち"),("自社株買い終了・1306ヘッジ","当日判定待ち・寄付とヘッジ価格で算定。保護中")):
+            if k not in seen:
+                p["accounts"].append(dict(group(k,[],None,note),status=note))
+        for k in ("JG04","S2-D",KEY,"A08","SW-020","A09","H04","A09+H04","A08+SW-020","BS07+D05","D04+SW-015","Alpha #2","Alpha #26"):
+            if k not in seen:
+                p["accounts"].append(dict(group(k,[],None,"計画の証跡不足"),status="データ不足による保留"))
+        conditions=read(root/"output/paper-no-rss"/p["as_of"]/"conditions.json") or {}
+        valid=conditions.get("target")==day and conditions.get("day")==p["as_of"]
+        for account in p["accounts"]:
+            if account["account"] in EARNINGS_ACCOUNTS:
+                account["status"]="翌朝判定待ち"
+            if account["account"] in ("旧P10＋JG04共用","P10_C_original","P05_P10_C_original","A09_D","H04_D","SW011_SW060_C","SW011_SW060_D"):
+                account["status"]="引け注文は当日判定待ち"
+            for row in account["rows"]:
+                if row["code"]=="1306":
+                    row["code"]="13060"
+                if valid and row["code"] in conditions["events"]:
+                    row.setdefault("action","JPX確認事項・"+"・".join(conditions["events"][row["code"]]))
+                elif not valid or not conditions.get("complete"):
+                    row.setdefault("action","JPX一部未確認・従来判定")
+    if not plans:
+        return
+    target=max(plans,key=lambda p:p["date"])
+    if target["as_of"]<START:
+        return
+    file=clean/"prices"/(target["as_of"][:7]+".parquet")
+    if file.is_file():
+        from research_workspace import temporary_duckdb
+        with temporary_duckdb(threads=1,memory_limit="192MB") as db:
+            prices=dict(db.execute("select Code,C from read_parquet(?) where Date=? and C>0",[str(file),target["as_of"]]).fetchall())
+        for g in target["accounts"]:
+            for r in g["rows"]:
+                if not r.get("reference") and r["code"] in prices:
+                    r["reference"]=prices[r["code"]]
+                    r.setdefault("action","前営業日終値・参考")
+                if r.get("reference") and r.get("shares"):
+                    r["estimate"]=float(r["shares"])*r["reference"]
 
 
 def swing_group(root, account, target, decision, days, *, archived_idr_preview=False):
@@ -208,6 +296,12 @@ def read_evening_plans(root, clean, holdout_accounts):
                root / "paper_runtime/paper-nz001-swing-20261124")
     sys.path[:0] = [str(path) for path in sources if str(path) not in sys.path]
     entries = list(evening_entries(root))
+    merged={}
+    for t,d,run in entries:
+        if t in merged and d==merged[t][0]:
+            run={**run,"candidates":{**merged[t][1].get("candidates",{}),**run.get("candidates",{})}}
+        merged[t]=(d,run)
+    entries=[(t,d,v) for t,(d,v) in merged.items()]
     if not entries:
         return []
     days = calendar(clean)

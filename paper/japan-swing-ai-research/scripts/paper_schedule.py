@@ -280,7 +280,13 @@ def evening_work(day, calendar):
         missing.add(NO_RSS)
     if not record_ready(earnings_evening_ready, through, target, preopen):
         missing.add(EARNINGS)
-    if preopen and not record_ready(shared_confirmed, target):
+    from paper_drafts import EARLY
+    if EARLY and day==through and not preopen:
+        statuses=paper.morning_status(target)
+        if any(statuses.get(k,{}).get("status")!="confirmed" for k in
+                (paper.pairs.GROUP,paper.s2d.KEY,paper.topix_friday.KEY,"JG04")):
+            missing.add(NO_RSS)
+    if (preopen or EARLY and day==through) and not record_ready(shared_confirmed, target):
         missing.add("shared-confirmation")
     return missing
 
@@ -433,7 +439,8 @@ def main(*, journal=sync_journal):
                     result["steps"].extend(update_accounts())
                 else:
                     result["steps"].extend(command(script, "update") for script in ACCOUNT_UPDATES if script in missing)
-            if (job == "overnight" or missing and "shared-confirmation" in missing) and market_ready and tomorrow(day, calendar):
+            from paper_drafts import EARLY
+            if (job == "overnight" or missing and "shared-confirmation" in missing) and market_ready and (tomorrow(day, calendar) or EARLY and day in calendar):
                 result["steps"].append(command(LEGACY_SHARED, "overnight"))
             manifest = os.getenv("PAPER_CLOUD_MARKET_MANIFEST")
             if job in ("prior-close", "overnight", "late-close") and day >= "2026-12-13" and manifest:

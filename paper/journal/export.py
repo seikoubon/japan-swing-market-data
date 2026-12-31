@@ -427,13 +427,29 @@ def build(root):
     from scripts.paper_practical_journal import extend
     practical = extend(root, records, plans, make_record, trade, holding)
     records.sort(key=lambda row: (row["day"], row["account"]))
+    from paper_drafts import EARLY
+    if EARLY:
+        from journal_plans import add_sealed
+        add_sealed(root,clean,plans,records)
     close_values(records, closing_quotes(records, clean / "prices"))
     add_company_names(records, clean / "master", plans)
     day = sorted({r["day"] for r in records})
-    return dict(schema=1, generated=datetime.now(JST).isoformat(timespec="seconds"), dates=day, records=records, plans=plans,
+    payload=dict(schema=1, generated=datetime.now(JST).isoformat(timespec="seconds"), dates=day, records=records, plans=plans,
                 accounts=[dict(id=account, group=group, stopped=RETIRED.get(account))
                           for group, accounts in GROUPS.items() for account in accounts]
                           + ([topix_friday] if topix_friday else []) + practical)
+    if (root/"output/paper-industry-comparison/current.json.gz").is_file():
+        from sector_live import load
+        from sector_journal import extend as add_industry
+        try:
+            from copy import deepcopy
+            state=load(root)
+            expanded=add_industry(deepcopy(payload),state,state["calendar"],state["registered"])
+            json.dumps(expanded,allow_nan=False)
+            return expanded
+        except Exception as exc:
+            print("Industry comparison unavailable ("+type(exc).__name__+")",file=sys.stderr)
+    return payload
 
 
 if __name__ == "__main__":

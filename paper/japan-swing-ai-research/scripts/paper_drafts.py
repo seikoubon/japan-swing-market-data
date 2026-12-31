@@ -27,9 +27,31 @@ def follows_market_closure(previous_session, day):
     return (date.fromisoformat(day) - date.fromisoformat(previous_session)).days > 1
 
 
-def confirmation_window(day, stamp, *, overnight=False, start="00:00"):
+from contextvars import ContextVar
+from contextlib import contextmanager
+from paper_conditions import next_session
+
+EARLY=False
+boundary=ContextVar("paper_boundary",default=None)
+
+
+@contextmanager
+def market_evening(previous,calendar):
+    target=next_session(previous,calendar)
+    token=boundary.set((previous,target))
+    try:
+        yield target
+    finally:
+        boundary.reset(token)
+
+
+def confirmation_window(day, stamp, *, overnight=False, start="00:00", decision=None):
     if overnight:
-        return stamp.hour >= 20 and tomorrow(stamp.date().isoformat(), (day,)) == day
+        today=stamp.date().isoformat()
+        if decision and decision==today<day and stamp.hour==20:
+            return True
+        return (stamp.hour>=20 and tomorrow(today,(day,))==day or
+                EARLY and stamp.hour==20 and boundary.get()==(today,day))
     return (datetime.fromisoformat(f"{day}T{start}:00+09:00") <= stamp
             < datetime.fromisoformat(f"{day}T09:00:00+09:00"))
 

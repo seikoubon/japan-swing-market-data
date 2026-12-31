@@ -350,6 +350,29 @@ def confirm_books(day, calendar, keys, result, *, offline=False, overnight=False
             result.setdefault("sync_warnings", []).append(f"{key} {reason}")
 
 
+def early_plans(day,calendar,result,offline):
+    """Seal only strategies whose complete input ends on the prior trading day."""
+    from paper_drafts import market_evening
+    with market_evening(day,calendar) as target:
+        prep=prepare_morning(target,day,offline=True)
+        manifest=os.getenv("PAPER_CLOUD_MARKET_MANIFEST")
+        if manifest:
+            prep["manifest_sha256"]=sha256(Path(manifest).read_bytes()).hexdigest()
+        result.update(target_session=target,preparation=prep)
+        if not prep["market_ready"] or prep["sync_warnings"]:
+            return
+        pending={key for key,row in morning_status(target).items() if row["status"]=="pending"}
+        eligible={pairs.GROUP,s2d.KEY,topix_friday.KEY,"JG04"}
+        candidates={pairs.GROUP:"ready"}
+        if "JG04" in pending:
+            candidates.update(holdout.morning(SimpleNamespace(day=target,strategy=["JG04"],
+                refresh=False,preview=True,overnight=True,calendar=calendar)) or {})
+        result["candidates"]=candidates
+        confirm_books(target,calendar,eligible & pending,result,offline=True,overnight=True)
+        result["confirmations"]={k:v for k,v in result["confirmations"].items() if k in eligible}
+        result["early_missing"]=sorted(k for k in eligible if result["confirmations"][k]["status"]!="confirmed")
+
+
 def overnight_drafts(day, calendar, *, offline, manifest_directory=None):
     through = calendar[calendar.index(day)-1]
     prep = prepare_morning(day, through, offline=offline, force_sync=True, manifest_directory=manifest_directory)
@@ -357,9 +380,12 @@ def overnight_drafts(day, calendar, *, offline, manifest_directory=None):
     if not prep["market_ready"] or not prep["r2_checked"]:
         return result
     result["closings"] = close_books(pending_closings(through, calendar), calendar)
-    result["candidates"] = candidates = holdout.morning(SimpleNamespace(
-        day=day, strategy=holdout.active_strategies(day), refresh=not offline, preview=True,
-        overnight=True, calendar=calendar))
+    active=holdout.active_strategies(day)
+    fixed={k:"reused" for k in active if (holdout.HERE/"desk"/k/day/"confirmation.json").is_file()}
+    candidates=holdout.morning(SimpleNamespace(
+        day=day, strategy=[k for k in active if k not in fixed], refresh=not offline, preview=True,
+        overnight=True, calendar=calendar)) or {}
+    result["candidates"]=candidates={**fixed,**candidates}
     if day >= idr.START:
         try:
             if manifest_directory is not None and not prep["paper_receipt_ready"]:
@@ -393,6 +419,7 @@ def run(phase, *, offline=False, manifest_directory=None):
         account = topix_friday.initialize(calendar)
         return {**result, "status": "ready", "paper": account, "first_session_preview":
                 topix_friday.prepare(topix_friday.START, calendar)}
+    early=False
     if phase == "overnight":
         if now.hour < 20:
             return {**result, "status": "outside_window"}
@@ -400,6 +427,8 @@ def run(phase, *, offline=False, manifest_directory=None):
         target = tomorrow(day, calendar)
         if target and target >= paper_inputs.START:
             return {**result, **overnight_drafts(target, calendar, offline=offline, manifest_directory=manifest_directory)}
+        from paper_drafts import EARLY
+        early=EARLY and day in calendar and now.hour==20
         phase = "close"
         result["target_session"] = None
     if phase=="pairs-setup":
@@ -472,6 +501,11 @@ def run(phase, *, offline=False, manifest_directory=None):
     result["status"] = ("review" if {"error", "review"}.intersection(close_rows) else
                         "morning_incomplete" if "pending" in morning_rows and ledger.now() >= ledger.clock(day,"08:54") else
                         "pending" if "pending" in close_rows + morning_rows else "complete")
+    if early and result["status"]=="complete":
+        try:
+            early_plans(day,calendar,result,offline)
+        except Exception as exc:
+            result["early_missing"]=[type(exc).__name__]
     return result
 
 

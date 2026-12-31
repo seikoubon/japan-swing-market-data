@@ -241,6 +241,16 @@ def install_pairs(module):
     def close_account(day, state, ticket, quotes, topix):
         return _update_pairs(original, day, state, ticket, quotes, topix)
 
+    if hasattr(module,"plan"):
+        original_plan=module.plan
+        def guarded(day,calendar,**kwargs):
+            ticket=original_plan(day,calendar,**kwargs)
+            if kwargs.get("overnight") and ticket["status"]=="sealed":
+                from paper_conditions import guard
+                for account in ticket["accounts"].values():
+                    guard(account,ticket["decision"],day)
+            return ticket
+        module.plan=guarded
     module.quote_day = quote_day
     module.close_account = close_account
     module._action_adapter = True

@@ -40,10 +40,11 @@ def run_engine(mode, root):
         DailyUpdate(storage, client, current.date(), end=incremental_target_date(current),
                     jst_hour=current.hour, mode="probe" if mode == "incremental-probe" else "publish",
                     require_established=True).run()
-        if mode=="daily" and os.environ.get("MARKET_EXTERNAL")=="true" and current.hour==19:
+        if mode=="daily" and os.environ.get("MARKET_EXTERNAL")=="true" and current.hour in (4,19):
             try:
-                from .jpx_terms import scheduled
-                scheduled(storage,json.loads((root / "reports/incremental-update.json").read_bytes()))
+                from .jpx_terms import morning_revision, scheduled
+                handler=scheduled if current.hour==19 else morning_revision
+                handler(storage,json.loads((root / "reports/incremental-update.json").read_bytes()))
             except Exception:
                 pass  # The paper reader treats an absent same-generation record as unavailable.
     finally:

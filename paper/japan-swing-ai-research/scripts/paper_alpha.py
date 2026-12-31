@@ -137,9 +137,13 @@ def plan(account, picks, state, day, decision, stamp, digest, reference):
         limit=tick*floor((bound+1e-9)/tick)
         orders.append(dict(**row,qty=qty,limit=limit,reserved=budget))
         free-=budget
-    return dict(account=account,day=day,decision=decision,sealed_at=stamp,manifest=digest,
+    ticket=dict(account=account,day=day,decision=decision,sealed_at=stamp,manifest=digest,
                 reference=reference,picks=picks,orders=orders,sells=sells,prior_nav=state["nav"],
                 prior_cash=state["cash"])
+    if not reference:
+        from paper_conditions import guard
+        guard(ticket,decision,day)
+    return ticket
 
 
 def settle(state, p, bars, tx):
@@ -272,6 +276,9 @@ def step(job, calendar, now, root=ROOT, data=None):
         through=max(d for d in calendar if d<today or (not morning and d==today))
         tomorrow=(now.date()+timedelta(days=1)).isoformat()
         target=tomorrow if not morning and tomorrow in calendar else None
+        from paper_drafts import EARLY, next_session
+        if EARLY and not morning and today in calendar and now.hour==20:
+            target=next_session(today,calendar)
         if complete(root,through,target):
             return result
         if not morning and now.hour<20:
@@ -318,6 +325,11 @@ def append_alpha(root,records,plans,make_record,trade,holding):
             rows=[dict(code=o["code"],company=o["company"],strategy=name,side=side,
                        shares=o["qty"],timing="寄付成行" if side=="sell" else f"寄付指値 {o['limit']:,}円")
                   for side,items in [("sell",p["sells"]),("buy",p["orders"])] for o in items]
+            if p.get("conditions"):
+                for row,o in zip(rows[len(p["sells"]):],p["orders"]):
+                    row.update(lock=o["reserved"],reference=o["close"],upper=o["limit"],status="確定")
+                rows.extend(dict(code=o["code"],company=o["company"],strategy=name,side="buy",
+                                 shares=None,lock=0,status="保留",timing="保留",action=o["hold"]) for o in p.get("withheld",[]))
             by_day[d]["accounts"].append(dict(account=name,prepared_jst=p["sealed_at"],rows=rows,
                 note=f"前夜確定。{p['decision']}引けの現金 {p['prior_cash']:,.0f}円。売却予定額は再利用しません。"))
         for d,s in sorted(account["days"].items()):

@@ -118,6 +118,8 @@ def inspect(root, job, day, calendar, *, market=None):
     i = calendar.index(through)
     target = calendar[i+1]
     preopen = target == ((date.fromisoformat(day)+timedelta(days=1)).isoformat() if evening else day)
+    from paper_drafts import EARLY
+    early = EARLY and evening and day==through
     due = [d for d in calendar[max(0, i-1):i+1] if d >= "2026-12-11"]
     out = root/"output"
     common = out/"paper-no-rss"
@@ -169,7 +171,7 @@ def inspect(root, job, day, calendar, *, market=None):
             check(set(state["checkpoint"]) == set(state["metrics"]) == expected and
                   all(math.isfinite(item["nav"]) for item in state["metrics"].values()), "partial_close")
             check(state["record_state"]=="sealed" or state.get("reconstruction"), "missing_seal")
-        if not preopen:
+        if not (preopen or early):
             return
         seal = read(pairs/target/"morning.json")
         check(seal["day"] == target and seal["decision"] == through and seal["status"] == "sealed"
@@ -204,7 +206,7 @@ def inspect(root, job, day, calendar, *, market=None):
             if name == "S2-D":
                 check(state["morning_status"]=="confirmed" or state.get("reconstruction"), "missing_seal")
             check(math.isfinite(state["end_nav" if name == "JG04" else "equity"]), "missing_nav")
-        if not preopen:
+        if not (preopen or early and name!="IDR26"):
             return
         seal = read(folder/target/("buy-confirmation.json" if name == "S2-D" else "morning.json"))
         check(seal["day"] == target and seal.get("decision", seal.get("previous")) == through, "wrong_decision")
@@ -270,7 +272,7 @@ def inspect(root, job, day, calendar, *, market=None):
                 overnight = {p["code"] for p in position["positions"] if p.get("strategy")=="P10"
                              and not p.get("restricted") and not p.get("frozen")}
                 check(overnight <= {s["code"] for s in row["sell_orders"]}, "missing_overnight_sale")
-        if shared and preopen:
+        if shared and (preopen or early):
             morning = read(folder/target/"morning.json")
             check(morning["day"]==target and morning["jg"]["status"]=="confirmed"
                   and isinstance(morning["jg"]["rows"],list), "missing_shared_confirmation")
@@ -313,11 +315,16 @@ def inspect(root, job, day, calendar, *, market=None):
                     state=arm["days"][d]
                     check(state["day"]==d and math.isfinite(state["nav"]) and isinstance(state["fills"],list),
                           "missing_alpha_close")
-            if not preopen or target < book["first"]:
+            if not (preopen or early) or target < book["first"]:
                 continue
             sealed = arm["plans"][target]
-            check(sealed["decision"] == through and sealed["day"]==target and
-                  sealed["manifest"]==checks.get("decision_market"), "alpha_input_mismatch")
+            pin=checks.get("decision_market")
+            if EARLY and sealed["sealed_at"][:10]==through and target>(date.fromisoformat(through)+timedelta(days=1)).isoformat():
+                source=read(common/through/"overnight.json")
+                check(source["target_session"]==target and source["preparation"]["market_ready"],"early_source")
+                pin=source["preparation"]["manifest_sha256"]
+            check(sealed["decision"]==through and sealed["day"]==target and pin and
+                  sealed["manifest"]==pin, "alpha_input_mismatch")
             if target >= "2026-12-17":
                 check(sealed.get("notice_through")==through and book["official_notices"]["through"] >= through,
                       "stale_delistings")

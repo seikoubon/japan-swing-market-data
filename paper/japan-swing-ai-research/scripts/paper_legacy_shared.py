@@ -20,20 +20,22 @@ def run(phase, clock, calendar):
     today = now.date().isoformat()
     if phase in ("morning", "overnight"):
         overnight = phase == "overnight"
-        day = tomorrow(today, calendar) if overnight else today
+        from paper_drafts import EARLY,next_session
+        early=EARLY and overnight and today in calendar and now.hour==20
+        day = next_session(today,calendar) if early else tomorrow(today, calendar) if overnight else today
         if day is None:
             return dict(status="market_closed")
         path = BOOK / day
         if day < START or (path / "morning.json").exists():
             return dict(status="already_complete")
-        if day not in calendar or not confirmation_window(day, now, overnight=overnight):
+        if day not in calendar or not confirmation_window(day, now, overnight=overnight,decision=today if early else None):
             return dict(status="outside_window")
         draft = read(path / "plan.json")
         receipt = jg.morning(day, draft["jg"])
         if receipt["status"] != "confirmed":
             raise ValueError(receipt["note"])
         stamp = clock()
-        if not confirmation_window(day, stamp, overnight=overnight):
+        if not confirmation_window(day, stamp, overnight=overnight,decision=today if early else None):
             raise ValueError("ペーパー注文の確定時間を過ぎました")
         seal(path / "morning.json", dict(day=day, filed=stamp.isoformat(timespec="seconds"), jg=receipt))
         return dict(status="complete", confirmed=day)

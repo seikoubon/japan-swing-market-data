@@ -36,6 +36,13 @@ def append_shared(root, records, plans, make_record, trade, holding):
                     + f' 寄り買付予定{morning_count}。P10引け候補{len(acct["close_candidates"])}件、'
                       f'条件付き試算{len(acct["conditional_close_orders"])}件・{amount(reserve)}。'
                       "前夜に確定した引け注文は0件。実測執行コスト未計測。")
+            if saved["decision"]>="2027-01-04" and (folder/"morning.json").is_file():
+                seal=read(folder/"morning.json")
+                if seal["jg"]["status"]=="confirmed" and seal["filed"][:10]==saved["decision"] and saved["jg"]["status"]=="fixed":
+                    for row in rows[:len(acct["open_orders"])]:
+                        row.update(timing="JG04寄り・前夜確定",status="確定")
+                    note=note.replace("既存の朝確認後","前夜の確認後")
+                    note+=" JG04照合済み "+seal["filed"]
             audit_path = folder / "auction-price-audit.json"
             if audit_path.is_file():
                 audit = read(audit_path)

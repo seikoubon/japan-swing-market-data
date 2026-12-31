@@ -89,7 +89,7 @@ def morning(day, evening_result):
     evidence(draft, day, evening_result["decision"])
     at = datetime.fromisoformat(seal["saved_jst"])
     if ((seal["case"], seal["day"]) != ("JG04", day) or at.utcoffset() != timedelta(hours=9)
-            or not (confirmation_window(day, at) or confirmation_window(day, at, overnight=True))
+            or not (confirmation_window(day, at) or confirmation_window(day, at, overnight=True, decision=evening_result["decision"]))
             or seal["orders_sha"] != draft["plan_sha"]):
         raise ValueError("JG04の寄り前確定を検証できません")
     orders = prepare(checked_csv(folder / "confirmed.csv", seal["orders_sha"]))
