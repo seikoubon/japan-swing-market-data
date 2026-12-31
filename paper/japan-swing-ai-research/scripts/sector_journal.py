@@ -110,11 +110,17 @@ def extend(payload,state,calendar,registered):
             status=session["status"]
             if status=="欠測":
                 status="新規保留・決済は各行を確認" if rows else "データ不足による保留"
-            elif not rows and not skipped and status!="新規停止":
+            elif status=="新規停止":
+                status="新規停止・決済は各行を確認" if rows else "新規停止"
+            elif rows:
+                status="一部保留" if any(not row["shares"] for row in rows) else "確定"
+            elif skipped:
+                status="データ不足による保留" if any("保留" in item for item in skipped) else "見送り"
+            else:
                 status="売買予定なし"
             note="。".join(filter(bool,[VERSION+" "+status, "余力 "+format(sum(session["free"][key].values()),",.0f")+"円",
                   "候補 "+candidates if candidates else "", "、".join(skipped)]))
-            plan["accounts"].append(dict(account=key,rows=rows,prepared_jst=session["at"],note=note))
+            plan["accounts"].append(dict(account=key,rows=rows,prepared_jst=None if session.get("gap") else session["at"],note=note,status=status))
     payload["plans"]=[by_date[k] for k in sorted(by_date)]
     stats=metrics(state,calendar)
     days={d for d,s in state["sessions"].items() if "ledger" in s}|set(state["frozen"])
@@ -143,6 +149,12 @@ def extend(payload,state,calendar,registered):
                     notice.append(f'欠測率{stats["missing"]:.2%}、後着{stats["late"]}件')
                 notice.append(f'資金利用率{m["utilization"]:.2%}、評価{state.get("evaluation",{}).get("report",stats)["decision"]}')
                 notice.append(f'買付{m["buy_days"]}日、最大下落{m["dd"]:.2%}、対TOPIX {m["excess"]:+,.0f}円')
+                if m["sharpe"] is not None:
+                    notice.append(f'日次Sharpe年率 {m["sharpe"]:.2f}')
+                if m["first_share"] is not None:
+                    notice.append(f'正の銘柄損益に占める最大銘柄 {m["first_share"]:.1%}、上位10銘柄 {m["top10_share"]:.1%}')
+                if k in stats["increments"]:
+                    notice.append(f'主口座との差（主－当口座） {stats["increments"][k]:+,.0f}円')
             if s.get("exceptions"):
                 notice.extend(c+" "+x for c,x in s["exceptions"].items() if any(p["code"]==c for p in orders+v["held"]))
             payload["records"].append(dict(account=k,day=day,status=status,orders=len(orders),
