@@ -7,7 +7,15 @@ name = "japan-swing-market-data"
 version = "0.1.0"
 description = "J-Quants V2 market data updater"
 requires-python = ">=3.12,<3.13"
-dependencies = ["httpx>=0.28,<0.29", "pyarrow>=26,<27", "duckdb>=2,<3", "boto3>=1.44,<2", "filelock>=3.20,<4", "tzdata>=2025.2"]
+dependencies = [
+    "httpx>=0.28,<0.29",
+    "pyarrow>=26,<27",
+    "duckdb>=2,<3",
+    "boto3>=1.44,<2",
+    "filelock>=3.20,<4",
+    "tzdata>=2025.2",
+    "xlrd==2.0.2",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=9,<10", "ruff>=0.14", "pyyaml>=6,<7", "moto[s3]>=5,<6"]

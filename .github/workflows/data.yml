@@ -60,6 +60,7 @@ jobs:
       - name: Run and verify market data
         env:
           PAPER_MARKET_SCHEMA_SHA256: 'b48f732b8387235d00782917627301b5d50c8738eb3a8e0098b4908b8c748a41'
+          MARKET_EXTERNAL: ${{ inputs.external_schedule }}
           MARKET_MODE: ${{ inputs.mode }}
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
           SWING_S3_BUCKET: ${{ secrets.SWING_S3_BUCKET }}
