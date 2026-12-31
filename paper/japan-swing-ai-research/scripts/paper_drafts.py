@@ -31,7 +31,7 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from paper_conditions import next_session
 
-EARLY=False
+EARLY=True
 boundary=ContextVar("paper_boundary",default=None)
 
 

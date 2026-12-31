@@ -9,7 +9,7 @@ from sector_market import load_friday
 from research_workspace import temporary_duckdb
 
 # One switch for all five. Pausing leaves exits and reconciliation running.
-MODE="disabled"
+MODE="active"
 FIRST="2027-01-08"
 
 
